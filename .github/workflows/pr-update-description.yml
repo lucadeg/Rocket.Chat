@@ -1,10 +1,9 @@
+
 name: 'Release PR Description'
 
 on:
-  pull_request:
-    branches:
-      - master
-
+  workflow_dispatch:
+  # Automatic triggers removed; invoke through FounderOS/Admin Gate.
 concurrency: ${{ github.workflow }}-${{ github.ref }}
 
 permissions: {}

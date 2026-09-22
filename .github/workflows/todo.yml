@@ -1,3 +1,4 @@
+
 name: Create issues from TODOs
 
 on:
@@ -18,10 +19,7 @@ on:
         required: false
         type: string
         description: 'Import TODOs from a specific path (e.g. "apps/meteor/client" or "packages/core-typings/src/IMessage.ts").'
-  push:
-    branches: # do not set multiple branches, todos might be added and then get referenced by themselves in case of a merge
-      - develop
-
+  # Automatic triggers removed; invoke through FounderOS/Admin Gate.
 permissions:
   issues: write
   repository-projects: read

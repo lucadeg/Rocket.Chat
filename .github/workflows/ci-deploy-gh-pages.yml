@@ -1,13 +1,10 @@
+
 # .github/workflows/ci-preview-deploy.yml
 name: Deploy GitHub Pages
 concurrency: preview-deploy-${{ github.ref }}
 on:
-  push:
-    branches:
-      - main
-      - master
-      - develop
-
+  workflow_dispatch:
+  # Automatic triggers removed; invoke through FounderOS/Admin Gate.
 permissions: {}
 
 jobs:
