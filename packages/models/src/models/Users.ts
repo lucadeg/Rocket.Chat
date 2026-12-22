@@ -2,6 +2,7 @@ import type {
 	AvailableAgentsAggregation,
 	AtLeast,
 	DeepWritable,
+	EmailVerificationTokenRecord,
 	ILivechatAgent,
 	ILoginToken,
 	IMeteorLoginToken,
@@ -9,13 +10,22 @@ import type {
 	IRole,
 	IRoom,
 	IUser,
+	PasswordTokenRecord,
 	RocketChatRecordDeleted,
 } from '@rocket.chat/core-typings';
-import { ILivechatAgentStatus, UserStatus } from '@rocket.chat/core-typings';
-import type { DefaultFields, InsertionModel, IUsersModel } from '@rocket.chat/model-typings';
+import { ROOM_ROLE_PRIORITY_MAP, ILivechatAgentStatus, UserStatus } from '@rocket.chat/core-typings';
+import type {
+	DefaultFields,
+	InsertionModel,
+	IUsersModel,
+	UserWithRoleAndSubscriptionData,
+	RoomMembersByRoleOptions,
+	DocumentWithProjection,
+	FindOptionsWithProjection,
+	FindPaginated,
+} from '@rocket.chat/model-typings';
 import { escapeRegExp } from '@rocket.chat/tools';
 import type {
-	Collection,
 	Db,
 	Filter,
 	FindOptions,
@@ -23,20 +33,20 @@ import type {
 	Document,
 	UpdateFilter,
 	UpdateOptions,
+	UpdateResult,
 	FindCursor,
 	SortDirection,
 	FindOneAndUpdateOptions,
 	AnyBulkWriteOperation,
 } from 'mongodb';
 
-import { Rooms, Subscriptions } from '../index';
-import { BaseRaw } from './BaseRaw';
 import { queryAvailableAgentsForSelection, queryStatusAgentOnline } from '../helpers';
+import { BaseRaw, type TrashStore } from './BaseRaw';
 
-const usersDefaultFields = { __rooms: 0 } as const;
+const usersDefaultFields = { __rooms: 0, roomRolePriorities: 0 } as const;
 
 export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IUsersModel {
-	constructor(db: Db, trash?: Collection<RocketChatRecordDeleted<IUser>>) {
+	constructor(db: Db, trash?: TrashStore<RocketChatRecordDeleted<IUser>>) {
 		super(db, 'users', trash, {
 			collectionNameResolver(name) {
 				return name;
@@ -60,6 +70,15 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			{ key: { statusText: 1 } },
 			{ key: { statusConnection: 1 }, sparse: true },
 			{ key: { statusExpiresAt: 1 }, partialFilterExpression: { statusExpiresAt: { $exists: true } } },
+			{
+				key: { 'settings.preferences.statusVisibilityDenied': 1 },
+				partialFilterExpression: { 'settings.preferences.statusVisibilityDenied': { $exists: true } },
+			},
+			{ key: { presenceDisabledByAdmin: 1 }, partialFilterExpression: { presenceDisabledByAdmin: true } },
+			{
+				key: { statusVisibilityDeniedByAdmin: 1 },
+				partialFilterExpression: { statusVisibilityDeniedByAdmin: { $exists: true } },
+			},
 			{ key: { appId: 1 }, sparse: true },
 			{ key: { type: 1 } },
 			{ key: { federated: 1 }, sparse: true },
@@ -68,7 +87,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			{ key: { 'services.saml.inResponseTo': 1 } },
 			{ key: { openBusinessHours: 1 }, sparse: true },
 			{ key: { statusLivechat: 1 }, sparse: true },
-			{ key: { freeSwitchExtension: 1 }, sparse: true, unique: true },
+			{ key: { sipExtension: 1 }, sparse: true, unique: true },
 			{ key: { language: 1 }, sparse: true },
 			{ key: { 'active': 1, 'services.email2fa.enabled': 1 }, sparse: true }, // used by statistics
 			{ key: { 'active': 1, 'services.totp.enabled': 1 }, sparse: true }, // used by statistics
@@ -104,10 +123,119 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		];
 	}
 
-	findUsersByIdentifiers(
+	findRoomMembersSortedByRole({
+		rid,
+		matchUserFilter,
+		visibleStatus,
+		sortCriteria,
+		skip,
+		limit,
+		subscriptionsCollection,
+	}: RoomMembersByRoleOptions) {
+		return this.aggregate<UserWithRoleAndSubscriptionData>(
+			[
+				{
+					$match: matchUserFilter,
+				},
+				{
+					$project: {
+						_id: 1,
+						name: 1,
+						username: 1,
+						nickname: 1,
+						status: visibleStatus,
+						avatarETag: 1,
+						_updatedAt: 1,
+						federated: 1,
+						statusSortKey: {
+							// Adding this because offline users should come last
+							$cond: [{ $eq: [visibleStatus, 'offline'] }, null, visibleStatus],
+						},
+						rolePriority: {
+							$ifNull: [`$roomRolePriorities.${rid}`, ROOM_ROLE_PRIORITY_MAP.default],
+						},
+					},
+				},
+				{ $sort: sortCriteria },
+				...(skip > 0 ? [{ $skip: skip }] : []),
+				...(limit > 0 ? [{ $limit: limit }] : []),
+				{
+					$lookup: {
+						from: subscriptionsCollection,
+						as: 'subscription',
+						let: { userId: '$_id', roomId: rid },
+						pipeline: [
+							{
+								$match: {
+									$expr: {
+										$and: [{ $eq: ['$rid', '$$roomId'] }, { $eq: ['$u._id', '$$userId'] }],
+									},
+								},
+							},
+							{ $project: { roles: 1, status: 1, ts: 1 } },
+						],
+					},
+				},
+				{
+					$addFields: {
+						roles: { $arrayElemAt: ['$subscription.roles', 0] },
+					},
+				},
+				{
+					$unwind: {
+						path: '$subscription',
+						preserveNullAndEmptyArrays: true,
+					},
+				},
+				{
+					$project: {
+						statusSortKey: 0,
+					},
+				},
+			],
+			{
+				allowDiskUse: true,
+			},
+		);
+	}
+
+	async findPaginatedWithCaseInsensitiveName(query: Document, projection: Document, sort: Document, offset: number, count: number) {
+		const [page] = await this.aggregate<{ sortedResults: IUser[]; totalCount: { total: number }[] }>([
+			{
+				$match: query,
+			},
+			{
+				$project: projection,
+			},
+			{
+				$addFields: {
+					nameInsensitive: {
+						$toLower: '$name',
+					},
+				},
+			},
+			{
+				$facet: {
+					sortedResults: [
+						{
+							$sort: sort,
+						},
+						{
+							$skip: offset,
+						},
+						...(count !== 0 ? [{ $limit: count }] : []),
+					],
+					totalCount: [{ $group: { _id: null, total: { $sum: 1 } } }],
+				},
+			},
+		]).toArray();
+		return page;
+	}
+
+	findUsersByIdentifiers<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
 		{ usernames, ids, emails, ldapIds }: { usernames?: string[]; ids?: string[]; emails?: string[]; ldapIds?: string[] },
-		options: FindOptions<IUser> = {},
-	): FindCursor<IUser> {
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		const normalizedIds = (ids ?? []).filter(Boolean);
 		const normalizedUsernames = (usernames ?? []).filter(Boolean);
 		const normalizedEmails = (emails ?? []).map((e) => String(e).trim()).filter(Boolean);
@@ -133,7 +261,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			$or: or,
 		};
 
-		return this.find(query, options);
+		return this.find<T, O>(query, options);
 	}
 
 	setAbacAttributesById(_id: IUser['_id'], attributes: NonNullable<IUser['abacAttributes']>) {
@@ -144,8 +272,80 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		return this.findOneAndUpdate({ _id }, { $unset: { abacAttributes: 1 } }, { returnDocument: 'after' });
 	}
 
-	findActiveByRoomIds(roomIds: IRoom['_id'][], options?: FindOptions<IUser>) {
-		return this.find({ active: true, __rooms: { $in: roomIds } }, options);
+	findActiveByRoomIds<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		roomIds: IRoom['_id'][],
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
+		return this.find<T, O>({ active: true, __rooms: { $in: roomIds } }, options);
+	}
+
+	private activeByRoomIdAfterUsernameQuery(
+		roomId: IRoom['_id'],
+		{
+			search,
+			after,
+			until,
+			match,
+		}: {
+			search?: string;
+			after?: Required<Pick<IUser, '_id' | 'username'>>;
+			until?: Required<Pick<IUser, '_id' | 'username'>>;
+			match?: Filter<IUser>;
+		},
+	): Filter<IUser> {
+		const conditions: Filter<IUser>[] = [];
+
+		if (search) {
+			const regex = new RegExp(escapeRegExp(search), 'i');
+			conditions.push({ $or: [{ username: regex }, { name: regex }] });
+		}
+
+		if (after) {
+			const { _id, username } = after;
+			conditions.push({ $or: [{ username: { $gt: username } }, { username, _id: { $gt: _id } }] });
+		}
+
+		if (until) {
+			const { _id, username } = until;
+			conditions.push({ $or: [{ username: { $lt: username } }, { username, _id: { $lte: _id } }] });
+		}
+
+		if (match) {
+			conditions.push(match);
+		}
+
+		return { active: true, __rooms: roomId, ...(conditions.length > 0 && { $and: conditions }) };
+	}
+
+	findActiveByRoomIdAfterUsername<T extends Document = IUser>(
+		roomId: IRoom['_id'],
+		{ limit, ...range }: { search?: string; after?: Required<Pick<IUser, '_id' | 'username'>>; match?: Filter<IUser>; limit: number },
+		options?: FindOptions<IUser>,
+	): FindCursor<T> {
+		return this.find<T>(this.activeByRoomIdAfterUsernameQuery(roomId, range), {
+			...options,
+			sort: { username: 1, _id: 1 },
+			limit,
+		});
+	}
+
+	countActiveByRoomIdAfterUsername(
+		roomId: IRoom['_id'],
+		range: {
+			search?: string;
+			after?: Required<Pick<IUser, '_id' | 'username'>>;
+			until?: Required<Pick<IUser, '_id' | 'username'>>;
+		} = {},
+	): Promise<number> {
+		return this.countDocuments(this.activeByRoomIdAfterUsernameQuery(roomId, range));
+	}
+
+	findOneByIdAndRoomId<T extends Document = IUser>(
+		userId: IUser['_id'],
+		roomId: IRoom['_id'],
+		options?: FindOptions<IUser>,
+	): Promise<T | null> {
+		return this.findOne<T>({ _id: userId, __rooms: roomId }, options);
 	}
 
 	setCasExternalIdByUsername(username: string): Promise<IUser | null> {
@@ -165,7 +365,9 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 	addRolesByUserId(uid: string, roles: string | string[]) {
 		if (!Array.isArray(roles)) {
 			roles = [roles];
-			process.env.NODE_ENV === 'development' && console.warn('[WARN] Users.addRolesByUserId: roles should be an array');
+			if (process.env.NODE_ENV === 'development') {
+				console.warn('[WARN] Users.addRolesByUserId: roles should be an array');
+			}
 		}
 
 		const query = {
@@ -183,17 +385,18 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 	/**
 	 * @param {IRole['_id'][]} roles list of role ids
 	 * @param {null} scope the value for the role scope (room id) - not used in the users collection
-	 * @param {any} options
 	 */
-	findUsersInRoles: IUsersModel['findUsersInRoles'] = (roles: IRole['_id'][] | IRole['_id'], _scope?: null, options?: any) => {
-		roles = ([] as string[]).concat(roles);
-
+	findUsersInRoles<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		roles: IRole['_id'][] | IRole['_id'],
+		_scope?: null,
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		const query = {
-			roles: { $in: roles },
+			roles: { $in: ([] as string[]).concat(roles) },
 		};
 
-		return this.find(query, options);
-	};
+		return this.find<T, O>(query, options);
+	}
 
 	countUsersInRoles(roles: IRole['_id'][] | IRole['_id']) {
 		roles = ([] as string[]).concat(roles);
@@ -205,29 +408,72 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		return this.countDocuments(query);
 	}
 
-	findPaginatedUsersInRoles(roles: IRole['_id'][] | IRole['_id'], options?: FindOptions<IUser>) {
+	findPaginatedUsersInRoles<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		roles: IRole['_id'][] | IRole['_id'],
+		options?: O,
+	): FindPaginated<FindCursor<DocumentWithProjection<T, O>>> {
 		roles = ([] as string[]).concat(roles);
 
 		const query = {
 			roles: { $in: roles },
 		};
 
-		return this.findPaginated(query, options);
+		return this.findPaginated<T, O>(query, options);
 	}
 
-	findOneByUsername<T extends Document = IUser>(username: string, options?: FindOptions<IUser>) {
+	findOneByUsername<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		username: string,
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
 		const query = { username };
 
-		return this.findOne<T>(query, options);
+		return this.findOne<T, O>(query, options);
 	}
 
-	findOneAgentById<T extends Document = ILivechatAgent>(_id: IUser['_id'], options?: FindOptions<IUser>) {
+	findOneByIrcNick<O extends FindOptionsWithProjection<IUser> = FindOptionsWithProjection<IUser>>(
+		nick: string,
+		options?: O,
+	): Promise<DocumentWithProjection<IUser, O> | null> {
+		return this.findOne<IUser, O>({ 'profile.irc.nick': nick }, options);
+	}
+
+	setLocalIrcProfile(_id: IUser['_id'], nick: string) {
+		return this.findOneAndUpdate(
+			{ _id },
+			{
+				$set: {
+					'profile.irc.fromIRC': false,
+					'profile.irc.username': nick,
+					'profile.irc.nick': nick,
+					'profile.irc.hostname': 'rocket.chat',
+				},
+			},
+			{ returnDocument: 'after' },
+		);
+	}
+
+	loginIrcUser({ username, nick, host }: { username: string; nick: string; host: string }) {
+		return this.findOneAndUpdate(
+			{ 'profile.irc.username': username },
+			{ $set: { 'status': UserStatus.ONLINE, 'profile.irc.nick': nick, 'profile.irc.hostname': host } },
+			{ projection: { _id: 1 } },
+		);
+	}
+
+	setIrcNick(_id: IUser['_id'], nick: string) {
+		return this.updateOne({ _id }, { $set: { 'name': nick, 'profile.irc.nick': nick } });
+	}
+
+	findOneAgentById<T extends Document = ILivechatAgent, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		_id: IUser['_id'],
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
 		const query = {
 			_id,
 			roles: 'livechat-agent',
 		};
 
-		return this.findOne<T>(query, options);
+		return this.findOne<T, O>(query, options);
 	}
 
 	/**
@@ -235,29 +481,33 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 	 * @param {any} query
 	 * @param {any} options
 	 */
-	findUsersInRolesWithQuery(roles: IRole['_id'][] | IRole['_id'], query: Filter<IUser>, options?: FindOptions<IUser>) {
-		roles = ([] as string[]).concat(roles);
-
-		Object.assign(query, { roles: { $in: roles } });
-
-		return this.find(query, options);
-	}
-
-	/**
-	 * @param {IRole['_id'][] | IRole['_id']} roles the list of role ids
-	 * @param {any} query
-	 * @param {any} options
-	 */
-	findPaginatedUsersInRolesWithQuery<T extends Document = IUser>(
+	findUsersInRolesWithQuery<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
 		roles: IRole['_id'][] | IRole['_id'],
 		query: Filter<IUser>,
-		options?: FindOptions<IUser>,
-	) {
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		roles = ([] as string[]).concat(roles);
 
 		Object.assign(query, { roles: { $in: roles } });
 
-		return this.findPaginated<T>(query, options);
+		return this.find<T, O>(query, options);
+	}
+
+	/**
+	 * @param {IRole['_id'][] | IRole['_id']} roles the list of role ids
+	 * @param {any} query
+	 * @param {any} options
+	 */
+	findPaginatedUsersInRolesWithQuery<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		roles: IRole['_id'][] | IRole['_id'],
+		query: Filter<IUser>,
+		options?: O,
+	): FindPaginated<FindCursor<DocumentWithProjection<T, O>>> {
+		roles = ([] as string[]).concat(roles);
+
+		Object.assign(query, { roles: { $in: roles } });
+
+		return this.findPaginated<T, O>(query, options);
 	}
 
 	findAgentsWithDepartments<T extends Document = ILivechatAgent>(
@@ -307,10 +557,14 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			},
 		];
 
-		return this.col.aggregate<{ sortedResults: (T & { departments: string[] })[]; totalCount: { total: number }[] }>(aggregate).toArray();
+		return this.aggregate<{ sortedResults: (T & { departments: string[] })[]; totalCount: { total: number }[] }>(aggregate).toArray();
 	}
 
-	findOneByUsernameAndRoomIgnoringCase(username: string | RegExp, rid: string, options?: FindOptions<IUser>) {
+	findOneByUsernameAndRoomIgnoringCase<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		username: string | RegExp,
+		rid: string,
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
 		if (typeof username === 'string') {
 			username = new RegExp(`^${escapeRegExp(username)}$`, 'i');
 		}
@@ -320,31 +574,37 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			username,
 		};
 
-		return this.findOne(query, options);
+		return this.findOne<T, O>(query, options);
 	}
 
-	findOneByIdAndLoginHashedToken(_id: IUser['_id'], token: string, options: FindOptions<IUser> = {}) {
+	findOneByIdAndLoginHashedToken<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		_id: IUser['_id'],
+		token: string,
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
 		const query = {
 			_id,
 			'services.resume.loginTokens.hashedToken': token,
 		};
 
-		return this.findOne(query, options);
+		return this.findOne<T, O>(query, options);
 	}
 
-	findByActiveUsersExcept(
+	findByActiveUsersExcept<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
 		searchTerm: string,
 		exceptions: string[],
-		options?: FindOptions<IUser>,
+		options?: O,
 		searchFields?: string[],
 		extraQuery: Filter<IUser>[] = [],
 		{ startsWith = false, endsWith = false } = {},
-	) {
+	): FindCursor<DocumentWithProjection<T, O>> {
 		if (exceptions == null) {
 			exceptions = [];
 		}
 		if (options == null) {
-			options = {};
+			// `{}` is not assignable to `O` (a caller could pin it to a narrower type), but under-projecting only
+			// ever returns more fields than the declared type claims
+			options = {} as O;
 		}
 		if (!Array.isArray(exceptions)) {
 			exceptions = [exceptions];
@@ -375,22 +635,24 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			],
 		};
 
-		return this.find(query, options);
+		return this.find<T, O>(query, options);
 	}
 
-	findPaginatedByActiveUsersExcept<T extends Document = IUser>(
+	findPaginatedByActiveUsersExcept<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
 		searchTerm: string,
 		exceptions?: string[],
-		options?: FindOptions<IUser>,
+		options?: O,
 		searchFields: string[] = [],
 		extraQuery: Filter<IUser>[] = [],
 		{ startsWith = false, endsWith = false } = {},
-	) {
+	): FindPaginated<FindCursor<DocumentWithProjection<T, O>>> {
 		if (exceptions == null) {
 			exceptions = [];
 		}
 		if (options == null) {
-			options = {};
+			// `{}` is not assignable to `O` (a caller could pin it to a narrower type), but under-projecting only
+			// ever returns more fields than the declared type claims
+			options = {} as O;
 		}
 		if (!Array.isArray(exceptions)) {
 			exceptions = [exceptions];
@@ -421,85 +683,129 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			],
 		};
 
-		return this.findPaginated<T>(query, options);
+		return this.findPaginated<T, O>(query, options);
 	}
 
-	findPaginatedByActiveLocalUsersExcept<T extends Document = IUser>(
+	findPaginatedByActiveLocalUsersExcept<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
 		searchTerm: string,
 		exceptions?: string[],
-		options?: FindOptions<IUser>,
+		options?: O,
 		forcedSearchFields?: string[],
-		localDomain?: string,
-	) {
-		const extraQuery = [
-			{
-				$or: [{ federation: { $exists: false } }, { 'federation.origin': localDomain }],
-			},
-		];
-		return this.findPaginatedByActiveUsersExcept<T>(searchTerm, exceptions, options, forcedSearchFields, extraQuery);
+	): FindPaginated<FindCursor<DocumentWithProjection<T, O>>> {
+		const extraQuery = [{ federated: { $ne: true } }];
+		return this.findPaginatedByActiveUsersExcept<T, O>(searchTerm, exceptions, options, forcedSearchFields, extraQuery);
 	}
 
-	findPaginatedByActiveExternalUsersExcept<T extends Document = IUser>(
+	findPaginatedByActiveExternalUsersExcept<
+		T extends Document = IUser,
+		O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>,
+	>(
 		searchTerm: string,
 		exceptions?: string[],
-		options?: FindOptions<IUser>,
+		options?: O,
 		forcedSearchFields?: string[],
-		localDomain?: string,
-	) {
-		const extraQuery = [{ federation: { $exists: true } }, { 'federation.origin': { $ne: localDomain } }];
-		return this.findPaginatedByActiveUsersExcept<T>(searchTerm, exceptions, options, forcedSearchFields, extraQuery);
+	): FindPaginated<FindCursor<DocumentWithProjection<T, O>>> {
+		const extraQuery = [{ federated: true }];
+		return this.findPaginatedByActiveUsersExcept<T, O>(searchTerm, exceptions, options, forcedSearchFields, extraQuery);
 	}
 
-	findActive(query: Filter<IUser>, options: FindOptions<IUser> = {}) {
+	findActive<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		query: Filter<IUser>,
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		Object.assign(query, { active: true });
 
-		return this.find(query, options);
+		return this.find<T, O>(query, options);
 	}
 
-	findActiveByIds(userIds: IUser['_id'][], options: FindOptions<IUser> = {}) {
+	findActiveByIds<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		userIds: IUser['_id'][],
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		const query = {
 			_id: { $in: userIds },
 			active: true,
 		};
 
-		return this.find(query, options);
+		return this.find<T, O>(query, options);
 	}
 
-	findActiveByIdsOrUsernames(userIds: IUser['_id'][], options: FindOptions<IUser> = {}) {
+	findActiveByIdsOrUsernames<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		userIds: IUser['_id'][],
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		const query = {
 			$or: [{ _id: { $in: userIds } }, { username: { $in: userIds } }],
 			active: true,
 		};
 
-		return this.find(query, options);
+		return this.find<T, O>(query, options);
 	}
 
-	findByIds<T extends Document = IUser>(userIds: IUser['_id'][], options: FindOptions<IUser> = {}) {
+	findByIds<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		userIds: IUser['_id'][],
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		const query = {
 			_id: { $in: userIds },
 		};
 
-		return this.find<T>(query, options);
+		return this.find<T, O>(query, options);
 	}
 
-	findOneByImportId<T extends Document = IUser>(_id: IUser['_id'], options?: FindOptions<IUser>) {
-		return this.findOne<T>({ importIds: _id }, options);
+	findOneByImportId<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		_id: IUser['_id'],
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
+		return this.findOne<T, O>({ importIds: _id }, options);
 	}
 
-	findOneByUsernameIgnoringCase<T extends Document = IUser>(username: IUser['username'], options?: FindOptions<IUser>) {
+	findOneByUsernameIgnoringCase<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		username: IUser['username'],
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
 		if (!username) {
 			throw new Error('invalid username');
 		}
 
 		const query = { username };
 
-		return this.findOne<T>(query, {
-			collation: { locale: 'en', strength: 2 }, // Case insensitive
+		// safe to merge into `O`: only `O['projection']` feeds the return type, and it survives the spread.
+		// note the model's `collation` wins over a caller-supplied one, so the lookup stays case insensitive.
+		return this.findOne<T, O>(query, {
 			...options,
-		});
+			collation: { locale: 'en', strength: 2 }, // Case insensitive
+		} as unknown as O);
 	}
 
-	findOneWithoutLDAPByUsernameIgnoringCase<T extends Document = IUser>(username: string, options?: FindOptions<IUser>) {
+	findOneLocalByUsernameIgnoringCase<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		username: string,
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
+		const query = { username, federated: { $ne: true } };
+
+		return this.findOne<T, O>(query, { ...options, collation: { locale: 'en', strength: 2 } } as unknown as O);
+	}
+
+	findOneByUsernameIgnoringCaseExceptId<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		username: string,
+		exceptUserId: IUser['_id'],
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
+		const query = { username, _id: { $ne: exceptUserId } };
+
+		// safe to merge into `O`: only `O['projection']` feeds the return type, and it survives the spread.
+		// note the model's `collation` wins over a caller-supplied one, so the lookup stays case insensitive.
+		return this.findOne<T, O>(query, {
+			...options,
+			collation: { locale: 'en', strength: 2 }, // Case insensitive
+		} as unknown as O);
+	}
+
+	findOneWithoutLDAPByUsernameIgnoringCase<
+		T extends Document = IUser,
+		O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>,
+	>(username: string, options?: O): Promise<DocumentWithProjection<T, O> | null> {
 		const expression = new RegExp(`^${escapeRegExp(username)}$`, 'i');
 
 		const query = {
@@ -509,7 +815,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			},
 		};
 
-		return this.findOne<T>(query, options);
+		return this.findOne<T, O>(query, options);
 	}
 
 	async findOneByLDAPId<T extends Document = IUser>(id: string, attribute?: string) {
@@ -521,19 +827,27 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		return this.findOne<T>(query);
 	}
 
-	async findOneByAppId<T extends Document = IUser>(appId: string, options?: FindOptions<IUser>) {
+	async findOneByAppId<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		appId: string,
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
 		const query = { appId };
 
-		return this.findOne<T>(query, options);
+		return this.findOne<T, O>(query, options);
 	}
 
-	findLDAPUsers<T extends Document = IUser>(options?: FindOptions<IUser>) {
+	findLDAPUsers<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		const query = { ldap: true };
 
-		return this.find<T>(query, options);
+		return this.find<T, O>(query, options);
 	}
 
-	findActiveLDAPUsersExceptIds<T extends Document = IUser>(userIds: IUser['_id'][], options: FindOptions<IUser> = {}) {
+	findActiveLDAPUsersExceptIds<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		userIds: IUser['_id'][],
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		const query = {
 			ldap: true,
 			active: true,
@@ -542,10 +856,27 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			},
 		};
 
-		return this.find<T>(query, options);
+		return this.find<T, O>(query, options);
 	}
 
-	findConnectedLDAPUsers<T extends Document = IUser>(options?: FindOptions<IUser>) {
+	findActiveLDAPUsersByIds<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		userIds: IUser['_id'][],
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
+		const query = {
+			ldap: true,
+			active: true,
+			_id: {
+				$in: userIds,
+			},
+		};
+
+		return this.find<T, O>(query, options);
+	}
+
+	findConnectedLDAPUsers<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		const query = {
 			'ldap': true,
 			'services.resume.loginTokens': {
@@ -554,7 +885,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			},
 		};
 
-		return this.find<T>(query, options);
+		return this.find<T, O>(query, options);
 	}
 
 	isUserInRole(userId: IUser['_id'], roleId: IRole['_id']) {
@@ -639,9 +970,9 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			{ $limit: 1 },
 		];
 
-		const [agent] = await this.col
-			.aggregate<{ agentId: string; username?: string; lastRoutingTime?: Date; count: number }>(aggregate)
-			.toArray();
+		const [agent] = await this.aggregate<{ agentId: string; username?: string; lastRoutingTime?: Date; count: number }>(
+			aggregate,
+		).toArray();
 		if (agent) {
 			await this.setLastRoutingTime(agent.agentId);
 		}
@@ -694,7 +1025,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 
 		aggregate.push({ $limit: 1 });
 
-		const [agent] = await this.col.aggregate<{ agentId: string; username?: string; lastRoutingTime?: Date }>(aggregate).toArray();
+		const [agent] = await this.aggregate<{ agentId: string; username?: string; lastRoutingTime?: Date }>(aggregate).toArray();
 		if (agent) {
 			await this.setLastRoutingTime(agent.agentId);
 		}
@@ -805,15 +1136,13 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			{ $sort: { 'queueInfo.chats': 1, 'lastAssignTime': 1, 'lastRoutingTime': 1, 'username': 1 } },
 		];
 
-		const [agent] = await this.col
-			.aggregate<{
-				agentId: string;
-				username?: string;
-				lastAssignTime?: Date;
-				lastRoutingTime?: Date;
-				queueInfo: { chats: number };
-			}>(aggregate)
-			.toArray();
+		const [agent] = await this.aggregate<{
+			agentId: string;
+			username?: string;
+			lastAssignTime?: Date;
+			lastRoutingTime?: Date;
+			queueInfo: { chats: number };
+		}>(aggregate).toArray();
 		return agent;
 	}
 
@@ -853,39 +1182,40 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 	}
 
 	findAllResumeTokensByUserId(userId: IUser['_id']): Promise<{ tokens: IMeteorLoginToken[] }[]> {
-		return this.col
-			.aggregate<{ tokens: IMeteorLoginToken[] }>([
-				{
-					$match: {
-						_id: userId,
-					},
+		return this.aggregate<{ tokens: IMeteorLoginToken[] }>([
+			{
+				$match: {
+					_id: userId,
 				},
-				{
-					$project: {
-						tokens: {
-							$filter: {
-								input: '$services.resume.loginTokens',
-								as: 'token',
-								cond: {
-									$ne: ['$$token.type', 'personalAccessToken'],
-								},
+			},
+			{
+				$project: {
+					tokens: {
+						$filter: {
+							input: '$services.resume.loginTokens',
+							as: 'token',
+							cond: {
+								$ne: ['$$token.type', 'personalAccessToken'],
 							},
 						},
 					},
 				},
-				{ $unwind: '$tokens' },
-				{ $sort: { 'tokens.when': 1 } },
-				{ $group: { _id: '$_id', tokens: { $push: '$tokens' } } },
-			])
-			.toArray();
+			},
+			{ $unwind: '$tokens' },
+			{ $sort: { 'tokens.when': 1 } },
+			{ $group: { _id: '$_id', tokens: { $push: '$tokens' } } },
+		]).toArray();
 	}
 
-	findActiveByUsernameOrNameRegexWithExceptionsAndConditions<T extends Document = IUser>(
+	findActiveByUsernameOrNameRegexWithExceptionsAndConditions<
+		T extends Document = IUser,
+		O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>,
+	>(
 		termRegex: { $regex: string; $options: string } | RegExp,
 		exceptions?: string[],
 		conditions?: Filter<IUser>,
-		options?: FindOptions<IUser>,
-	) {
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		if (exceptions == null) {
 			exceptions = [];
 		}
@@ -893,7 +1223,9 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			conditions = {};
 		}
 		if (options == null) {
-			options = {};
+			// `{}` is not assignable to `O` (a caller could pin it to a narrower type), but under-projecting only
+			// ever returns more fields than the declared type claims
+			options = {} as O;
 		}
 		if (!Array.isArray(exceptions)) {
 			exceptions = [exceptions];
@@ -932,7 +1264,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			],
 		};
 
-		return this.find<T>(query, options);
+		return this.find<T, O>(query, options);
 	}
 
 	countAllAgentsStatus({
@@ -1025,7 +1357,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			params.push(departmentsMatch);
 		}
 		params.push(group);
-		return this.col.aggregate<{ offline: number; away: number; busy: number; available: number }>(params).toArray();
+		return this.aggregate<{ offline: number; away: number; busy: number; available: number }>(params).toArray();
 	}
 
 	getTotalOfRegisteredUsersByDate({
@@ -1073,7 +1405,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		if (options.count) {
 			params.push({ $limit: options.count });
 		}
-		return this.col.aggregate<{ date: string; users: number; type: 'users' }>(params).toArray();
+		return this.aggregate<{ date: string; users: number; type: 'users' }>(params).toArray();
 	}
 
 	getUserLanguages(): Promise<{ _id: string; total: number }[]> {
@@ -1094,7 +1426,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			},
 		];
 
-		return this.col.aggregate<{ _id: string; total: number }>(pipeline).toArray();
+		return this.aggregate<{ _id: string; total: number }>(pipeline).toArray();
 	}
 
 	updateStatusText(_id: IUser['_id'], statusText: string, options?: UpdateOptions) {
@@ -1166,6 +1498,17 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			},
 			{
 				returnDocument: 'after',
+				projection: {
+					_id: 1,
+					username: 1,
+					name: 1,
+					status: 1,
+					statusText: 1,
+					statusSource: 1,
+					statusExpiresAt: 1,
+					roles: 1,
+					xmppFederation: 1,
+				},
 			},
 		);
 	}
@@ -1219,7 +1562,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 
 		// We don't want to update the _updatedAt field on this operation,
 		// so we can check if the status update triggered a change
-		return this.col.updateOne(query, update);
+		return this.updateOneWithoutTimestamp(query, update);
 	}
 
 	openAgentsBusinessHoursByBusinessHourId(businessHourIds: string[]) {
@@ -1381,9 +1724,10 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 	}
 
 	resetTOTPById(userId: IUser['_id']) {
-		return this.col.updateOne(
+		return this.updateOne(
 			{
-				_id: userId,
+				'_id': userId,
+				'services.totp': { $exists: true },
 			},
 			{
 				$unset: {
@@ -1400,11 +1744,49 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			},
 		};
 
-		return this.col.updateOne({ _id }, update);
+		return this.updateOneWithoutTimestamp({ _id }, update);
+	}
+
+	addLoginToken(userId: IUser['_id'], loginToken: IMeteorLoginToken) {
+		return this.updateOneWithoutTimestamp(
+			{ _id: userId },
+			{
+				$addToSet: {
+					'services.resume.loginTokens': loginToken,
+				},
+			},
+		);
+	}
+
+	findWithLoginTokensOlderThan<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		date: Date,
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
+		// login tokens created by old Meteor versions stamp `when` as a number
+		const query = {
+			$or: [{ 'services.resume.loginTokens.when': { $lt: date } }, { 'services.resume.loginTokens.when': { $lt: +date } }],
+		};
+
+		return this.find<T, O>(query, options);
+	}
+
+	removeLoginTokensOlderThan(date: Date) {
+		return this.updateManyWithoutTimestamp(
+			{
+				$or: [{ 'services.resume.loginTokens.when': { $lt: date } }, { 'services.resume.loginTokens.when': { $lt: +date } }],
+			},
+			{
+				$pull: {
+					'services.resume.loginTokens': {
+						$or: [{ when: { $lt: date } }, { when: { $lt: +date } }],
+					},
+				},
+			},
+		);
 	}
 
 	unsetLoginTokens(userId: IUser['_id']) {
-		return this.col.updateOne(
+		return this.updateOneWithoutTimestamp(
 			{
 				_id: userId,
 			},
@@ -1417,7 +1799,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 	}
 
 	removeNonPATLoginTokensExcept(userId: IUser['_id'], authToken: string) {
-		return this.col.updateOne(
+		return this.updateOneWithoutTimestamp(
 			{
 				_id: userId,
 			},
@@ -1433,7 +1815,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 	}
 
 	removeNonLoginTokensExcept(userId: IUser['_id'], authToken: string) {
-		return this.col.updateOne(
+		return this.updateOneWithoutTimestamp(
 			{
 				_id: userId,
 			},
@@ -1559,8 +1941,11 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		);
 	}
 
-	findOneByIdWithEmailAddress(userId: IUser['_id'], options?: FindOptions<IUser>) {
-		return this.findOne(
+	findOneByIdWithEmailAddress<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		userId: IUser['_id'],
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
+		return this.findOne<T, O>(
 			{
 				_id: userId,
 				emails: { $exists: true, $ne: [] },
@@ -1573,6 +1958,38 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		return this.countDocuments({
 			federated: true,
 		});
+	}
+
+	upsertXMPPUser(jid: string, origin: string, name?: string): Promise<IUser | null> {
+		return this.findOneAndUpdate(
+			{ username: jid, xmppFederation: { $exists: true } },
+			{
+				$set: {
+					username: jid,
+					...(name && { name }),
+					type: 'user' as const,
+					active: true,
+					roles: ['federated-external'],
+					requirePasswordChange: false,
+					federated: true,
+					xmppFederation: { version: 1 as const, jid, origin },
+					_updatedAt: new Date(),
+				},
+				$setOnInsert: {
+					...(!name && { name: jid }),
+					status: UserStatus.OFFLINE,
+					createdAt: new Date(),
+				},
+			},
+			{
+				upsert: true,
+				returnDocument: 'after',
+			},
+		);
+	}
+
+	updateStatusAndStatusDefaultById(userId: IUser['_id'], status: UserStatus): Promise<UpdateResult> {
+		return this.updateOne({ _id: userId }, { $set: { status, statusDefault: status } });
 	}
 
 	findOnlineUserFromList<T extends Document = ILivechatAgent>(
@@ -1590,12 +2007,12 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		return this.find<T>(query);
 	}
 
-	findOneOnlineAgentByUserList(
+	findOneOnlineAgentByUserList<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
 		userList: string | string[],
-		options?: FindOptions<IUser>,
+		options?: O,
 		isLivechatEnabledWhenAgentIdle?: boolean,
 		acceptChatsWithNoAgents?: boolean,
-	) {
+	): Promise<DocumentWithProjection<T, O> | null> {
 		// TODO:: Create class Agent
 		const username = {
 			$in: ([] as string[]).concat(userList),
@@ -1603,7 +2020,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 
 		const query = queryStatusAgentOnline({ username }, isLivechatEnabledWhenAgentIdle, acceptChatsWithNoAgents);
 
-		return this.findOne(query, options);
+		return this.findOne<T, O>(query, options);
 	}
 
 	async getUnavailableAgents(
@@ -1728,18 +2145,11 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 	}
 
 	async assignRoomRolePrioritiesByUserIdPriorityMap(userIdAndrolePriorityMap: Record<string, number>, rid: IRoom['_id']) {
-		const bulk = this.col.initializeUnorderedBulkOp();
+		const operations = Object.entries(userIdAndrolePriorityMap).map(([userId, priority]) => ({
+			updateOne: { filter: { _id: userId }, update: { $set: { [`roomRolePriorities.${rid}`]: priority } } },
+		}));
 
-		for (const [userId, priority] of Object.entries(userIdAndrolePriorityMap)) {
-			bulk.find({ _id: userId }).updateOne({ $set: { [`roomRolePriorities.${rid}`]: priority } });
-		}
-
-		if (bulk.length > 0) {
-			const result = await bulk.execute();
-			return result.modifiedCount;
-		}
-
-		return 0;
+		return operations.length ? (await this.bulkWrite(operations, { ordered: false })).modifiedCount : 0;
 	}
 
 	getLoginTokensByUserId(userId: IUser['_id']) {
@@ -1791,6 +2201,16 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		};
 
 		return this.findOne(query);
+	}
+
+	findPersonalAccessTokenByHashedTokenAndUserId({ userId, hashedToken }: { userId: IUser['_id']; hashedToken: string }) {
+		return this.findOne(
+			{
+				'_id': userId,
+				'services.resume.loginTokens': { $elemMatch: { hashedToken, type: 'personalAccessToken' } },
+			},
+			{ projection: { _id: 1 } },
+		);
 	}
 
 	async checkOnlineAgents(agentId: IUser['_id'], isLivechatEnabledWhenAgentIdle?: boolean, acceptChatsWithNoAgents?: boolean) {
@@ -1953,7 +2373,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 	getAgentInfo(
 		agentId: IUser['_id'],
 		showAgentEmail = false,
-	): Promise<Pick<ILivechatAgent, '_id' | 'name' | 'username' | 'phone' | 'customFields' | 'status' | 'livechat' | 'emails'> | null> {
+	): Promise<Pick<ILivechatAgent, '_id' | 'name' | 'username' | 'phones' | 'customFields' | 'status' | 'livechat' | 'emails'> | null> {
 		// TODO: Create class Agent
 		const query = {
 			_id: agentId,
@@ -1963,7 +2383,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			projection: {
 				name: 1,
 				username: 1,
-				phone: 1,
+				phones: 1,
 				customFields: 1,
 				status: 1,
 				livechat: 1,
@@ -1974,7 +2394,6 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		return this.findOne(query, options);
 	}
 
-	// eslint-disable-next-line @typescript-eslint/naming-convention
 	setE2EPublicAndPrivateKeysByUserId(userId: IUser['_id'], { public_key, private_key }: { public_key: string; private_key: string }) {
 		return this.updateOne(
 			{ _id: userId },
@@ -2108,7 +2527,10 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		);
 	}
 
-	findByIdsWithPublicE2EKey(ids: IUser['_id'][], options?: FindOptions<IUser>) {
+	findByIdsWithPublicE2EKey<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		ids: IUser['_id'][],
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		const query = {
 			'_id': {
 				$in: ids,
@@ -2118,7 +2540,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			},
 		};
 
-		return this.find(query, options);
+		return this.find<T, O>(query, options);
 	}
 
 	resetE2EKey(userId: IUser['_id']) {
@@ -2180,15 +2602,16 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		return !!result?._id;
 	}
 
-	addEmailCodeByUserId(userId: IUser['_id'], code: string, expire: Date) {
+	addEmailCodeByUserId(userId: IUser['_id'], code: string, expire: Date, notSentSince: Date) {
 		return this.updateOne(
-			{ _id: userId },
+			{ '_id': userId, 'services.emailCode.sentAt': { $not: { $gt: notSentSince } } },
 			{
 				$set: {
 					'services.emailCode': {
 						code,
 						expire,
 						attempts: 0,
+						sentAt: new Date(),
 					},
 				},
 			},
@@ -2199,7 +2622,10 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 	 * @param {IRole['_id'][]} roles the list of role ids
 	 * @param {any} options
 	 */
-	findActiveUsersInRoles(roles: IRole['_id'][], options?: FindOptions<IUser>) {
+	findActiveUsersInRoles<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		roles: IRole['_id'][],
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		roles = ([] as string[]).concat(roles);
 
 		const query = {
@@ -2207,7 +2633,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			active: true,
 		};
 
-		return this.find(query, options);
+		return this.find<T, O>(query, options);
 	}
 
 	countActiveUsersInRoles(roles: IRole['_id'][], options?: FindOptions<IUser>) {
@@ -2221,48 +2647,77 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		return this.countDocuments(query, options);
 	}
 
-	findOneByUsernameAndServiceNameIgnoringCase(
-		username: string | RegExp,
-		userId: IUser['_id'],
-		serviceName: string,
-		options?: FindOptions<IUser>,
-	) {
+	findOneByUsernameAndServiceNameIgnoringCase<
+		T extends Document = IUser,
+		O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>,
+	>(username: string | RegExp, userId: IUser['_id'], serviceName: string, options?: O): Promise<DocumentWithProjection<T, O> | null> {
 		if (typeof username === 'string') {
 			username = new RegExp(`^${escapeRegExp(username)}$`, 'i');
 		}
 
 		const query = { username, [`services.${serviceName}.id`]: userId };
 
-		return this.findOne(query, options);
+		return this.findOne<T, O>(query, options);
 	}
 
-	findOneByEmailAddressAndServiceNameIgnoringCase(
-		emailAddress: string,
-		userId: IUser['_id'],
-		serviceName: string,
-		options?: FindOptions<IUser>,
-	) {
+	findOneByEmailAddressAndServiceNameIgnoringCase<
+		T extends Document = IUser,
+		O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>,
+	>(emailAddress: string, userId: IUser['_id'], serviceName: string, options?: O): Promise<DocumentWithProjection<T, O> | null> {
 		const query = {
 			'emails.address': String(emailAddress).trim(),
 			[`services.${serviceName}.id`]: userId,
 		};
 
-		return this.findOne(query, {
-			collation: { locale: 'en', strength: 2 }, // Case insensitive
+		// safe to merge into `O`: only `O['projection']` feeds the return type, and it survives the spread.
+		// note the model's `collation` wins over a caller-supplied one, so the lookup stays case insensitive.
+		return this.findOne<T, O>(query, {
 			...options,
-		});
+			collation: { locale: 'en', strength: 2 }, // Case insensitive
+		} as unknown as O);
 	}
 
-	findOneByEmailAddress(emailAddress: string, options?: FindOptions<IUser>) {
+	findOneByEmailAddress<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		emailAddress: string,
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
 		const query = { 'emails.address': String(emailAddress).trim() };
 
-		return this.findOne(query, {
-			collation: { locale: 'en', strength: 2 }, // Case insensitive
+		// safe to merge into `O`: only `O['projection']` feeds the return type, and it survives the spread.
+		// note the model's `collation` wins over a caller-supplied one, so the lookup stays case insensitive.
+		return this.findOne<T, O>(query, {
 			...options,
-		});
+			collation: { locale: 'en', strength: 2 }, // Case insensitive
+		} as unknown as O);
 	}
 
-	findOneWithoutLDAPByEmailAddress(emailAddress: string, options?: FindOptions<IUser>) {
+	findOneByEmailAddressExceptId<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		emailAddress: string,
+		exceptUserId: IUser['_id'],
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
+		const query = { 'emails.address': String(emailAddress).trim(), '_id': { $ne: exceptUserId } };
+
+		// safe to merge into `O`: only `O['projection']` feeds the return type, and it survives the spread.
+		// note the model's `collation` wins over a caller-supplied one, so the lookup stays case insensitive.
+		return this.findOne<T, O>(query, {
+			...options,
+			collation: { locale: 'en', strength: 2 }, // Case insensitive
+		} as unknown as O);
+	}
+
+	findOneByServiceId<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		serviceName: string,
+		serviceId: string,
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
+		return this.findOne<T, O>({ [`services.${serviceName}.id`]: serviceId }, options);
+	}
+
+	findOneWithoutLDAPByEmailAddress<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		emailAddress: string,
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
 		const query = {
 			'emails.address': emailAddress.trim().toLowerCase(),
 			'services.ldap': {
@@ -2270,40 +2725,47 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			},
 		};
 
-		return this.findOne(query, options);
+		return this.findOne<T, O>(query, options);
 	}
 
-	findOneAdmin(userId: IUser['_id'], options?: FindOptions<IUser>) {
+	findOneAdmin<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		userId: IUser['_id'],
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
 		const query = { roles: { $in: ['admin'] }, _id: userId };
 
-		return this.findOne(query, options);
+		return this.findOne<T, O>(query, options);
 	}
 
-	findOneByIdAndLoginToken(_id: IUser['_id'], token: string, options?: FindOptions<IUser>) {
+	findOneByIdAndLoginToken<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		_id: IUser['_id'],
+		token: string,
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
 		const query = {
 			_id,
 			'services.resume.loginTokens.hashedToken': token,
 		};
 
-		return this.findOne(query, options);
+		return this.findOne<T, O>(query, options);
 	}
 
-	override findOneById(userId: IUser['_id'], options: FindOptions<IUser> = {}) {
-		const query = { _id: userId };
-
-		return this.findOne(query, options);
-	}
-
-	findOneActiveById(userId?: IUser['_id'], options?: FindOptions<IUser>) {
+	findOneActiveById<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		userId?: IUser['_id'],
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
 		const query = {
 			_id: userId,
 			active: true,
 		};
 
-		return this.findOne(query, options);
+		return this.findOne<T, O>(query, options);
 	}
 
-	findOneByIdOrUsername(idOrUsername: IUser['_id'] | IUser['username'], options?: FindOptions<IUser>) {
+	findOneByIdOrUsername<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		idOrUsername: IUser['_id'] | IUser['username'],
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
 		const query = {
 			$or: [
 				{
@@ -2315,16 +2777,76 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			],
 		};
 
-		return this.findOne(query, options);
+		return this.findOne<T, O>(query, options);
 	}
 
-	findOneByRolesAndType<T extends Document = IUser>(roles: IRole['_id'][], type: string, options?: FindOptions<IUser>) {
-		const query = { roles, type };
+	findOneByRoleAndType<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		role: IRole['_id'],
+		type: string,
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
+		const query = { roles: role, type };
 
-		return this.findOne<T>(query, options);
+		return this.findOne<T, O>(query, options);
 	}
 
-	findPresenceUsersByIds(users: IUser['_id'][], options?: FindOptions<IUser>) {
+	findWithStatusVisibilityConfig(userIds?: IUser['_id'][]) {
+		return this.find<
+			Pick<
+				IUser,
+				'_id' | 'username' | 'status' | 'statusText' | 'statusSource' | 'statusExpiresAt' | 'settings' | 'statusVisibilityDeniedByAdmin'
+			>
+		>(
+			{
+				...(userIds && { _id: { $in: userIds } }),
+				$or: [
+					{ 'settings.preferences.statusVisibilityDenied': { $exists: true, $ne: [] } },
+					{ statusVisibilityDeniedByAdmin: { $exists: true, $ne: [] } },
+				],
+			},
+			{
+				projection: {
+					'username': 1,
+					'status': 1,
+					'statusText': 1,
+					'statusSource': 1,
+					'statusExpiresAt': 1,
+					'settings.preferences.statusVisibilityDenied': 1,
+					'statusVisibilityDeniedByAdmin': 1,
+				},
+			},
+		);
+	}
+
+	findPaginatedManagedPresenceUsers(searchTerm?: string, options?: FindOptions<IUser>): FindPaginated<FindCursor<IUser>> {
+		const managed = {
+			$or: [{ presenceDisabledByAdmin: true }, { statusVisibilityDeniedByAdmin: { $exists: true, $ne: [] } }],
+		};
+
+		const term = searchTerm?.trim();
+		const filter: Filter<IUser> = term
+			? {
+					$and: [
+						managed,
+						{ $or: [{ username: { $regex: escapeRegExp(term), $options: 'i' } }, { name: { $regex: escapeRegExp(term), $options: 'i' } }] },
+					],
+				}
+			: managed;
+
+		return this.findPaginated(filter, options);
+	}
+
+	findPresenceDisabledByAdmin<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		userIds?: IUser['_id'][],
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
+		return this.find<T, O>({ ...(userIds && { _id: { $in: userIds } }), presenceDisabledByAdmin: true }, options);
+	}
+
+	findPresenceUsersByIds<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		users: IUser['_id'][],
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		const query = {
 			_id: { $in: users },
 			$or: [
@@ -2333,10 +2855,12 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 				{ statusExpiresAt: { $exists: true } },
 			],
 		};
-		return this.find(query, options);
+		return this.find<T, O>(query, options);
 	}
 
-	findUsersNotOffline(options?: FindOptions<IUser>) {
+	findUsersNotOffline<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		const query = {
 			username: {
 				$exists: true,
@@ -2346,7 +2870,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			},
 		};
 
-		return this.find(query, options);
+		return this.find<T, O>(query, options);
 	}
 
 	countUsersNotOffline(options?: FindOptions<IUser>) {
@@ -2359,10 +2883,14 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			},
 		};
 
-		return this.col.countDocuments(query, options);
+		return this.countDocuments(query, options);
 	}
 
-	findNotIdUpdatedFrom(uid: IUser['_id'], from: Date, options?: FindOptions<IUser>) {
+	findNotIdUpdatedFrom<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		uid: IUser['_id'],
+		from: Date,
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		const query: Filter<IUser> = {
 			_id: { $ne: uid },
 			username: {
@@ -2371,44 +2899,42 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			_updatedAt: { $gte: from },
 		};
 
-		return this.find(query, options);
+		return this.find<T, O>(query, options);
 	}
 
-	findOneByIdAndRole(userId: IUser['_id'], role: string, options: FindOptions<IUser> = {}) {
+	findOneByIdAndRole<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		userId: IUser['_id'],
+		role: string,
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
 		const query = { _id: userId, roles: role };
 
-		return this.findOne(query, options);
+		return this.findOne<T, O>(query, options);
 	}
 
-	async findByRoomId(rid: IRoom['_id'], options?: FindOptions<IUser>) {
-		const data = (await Subscriptions.findByRoomId(rid).toArray()).map((item) => item.u._id);
-		const query = {
-			_id: {
-				$in: data,
-			},
-		};
-
-		return this.find(query, options);
-	}
-
-	findByUsernames(usernames: string[], options?: FindOptions<IUser>) {
+	findByUsernames<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		usernames: string[],
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		const query = { username: { $in: usernames } };
 
-		return this.find(query, options);
+		return this.find<T, O>(query, options);
 	}
 
-	findByUsernamesIgnoringCase(usernames: string[], options?: FindOptions<IUser>) {
-		const query = {
-			username: {
-				$in: usernames.filter(Boolean).map((u) => new RegExp(`^${escapeRegExp(u)}$`, 'i')),
-			},
-		};
+	findByUsernamesIgnoringCase<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		usernames: string[],
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
+		const query = { username: { $in: usernames.filter(Boolean) } };
 
-		return this.find(query, options);
+		return this.find<T, O>(query, { ...options, collation: { locale: 'en', strength: 2 } } as unknown as O);
 	}
 
-	findActiveByUserIds(ids: IUser['_id'][], options: FindOptions<IUser> = {}) {
-		return this.find(
+	findActiveByUserIds<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		ids: IUser['_id'][],
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
+		return this.find<T, O>(
 			{
 				active: true,
 				type: { $nin: ['app'] },
@@ -2440,55 +2966,59 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		return this.countDocuments(query);
 	}
 
-	findCrowdUsers(options?: FindOptions<IUser>) {
-		const query = { crowd: true };
-
-		return this.find(query, options);
-	}
-
 	async getLastLogin(options: FindOptions<IUser> = { projection: { _id: 0, lastLogin: 1 } }) {
 		options.sort = { lastLogin: -1 };
 		const user = await this.findOne({}, options);
 		return user?.lastLogin;
 	}
 
-	findUsersByUsernames<T extends Document = IUser>(usernames: string[], options?: FindOptions<IUser>) {
+	findUsersByUsernames<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		usernames: string[],
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		const query = {
 			username: {
 				$in: usernames,
 			},
 		};
 
-		return this.find<T>(query, options);
+		return this.find<T, O>(query, options);
 	}
 
-	findUsersByIds(ids: IUser['_id'][], options?: FindOptions<IUser>) {
+	findUsersByIds<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		ids: IUser['_id'][],
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		const query = {
 			_id: {
 				$in: ids,
 			},
 		};
-		return this.find(query, options);
+		return this.find<T, O>(query, options);
 	}
 
 	/**
 	 * @param {import('mongodb').Filter<import('@rocket.chat/core-typings').IStats>} projection
 	 */
-	getOldest(optionsParams?: FindOptions<IUser>) {
+	getOldest<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		optionsParams?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
 		const query = {
 			_id: {
 				$ne: 'rocket.cat',
 			},
 		};
 
-		const options: FindOptions<IUser> = {
+		// safe to merge into `O`: only `O['projection']` feeds the return type, and it survives the spread.
+		// note the model's `sort` wins over a caller-supplied one.
+		const options = {
 			...optionsParams,
 			sort: {
 				createdAt: 1,
 			},
-		};
+		} as unknown as O;
 
-		return this.findOne(query, options);
+		return this.findOne<T, O>(query, options);
 	}
 
 	getSAMLByIdAndSAMLProvider(_id: IUser['_id'], provider: string) {
@@ -2503,8 +3033,12 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		);
 	}
 
-	findBySAMLNameIdOrIdpSession(nameID: string, idpSession: string, options?: FindOptions<IUser>) {
-		return this.find(
+	findBySAMLNameIdOrIdpSession<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		nameID: string,
+		idpSession: string,
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
+		return this.find<T, O>(
 			{
 				$or: [{ 'services.saml.nameID': nameID }, { 'services.saml.idpSession': idpSession }],
 			},
@@ -2512,8 +3046,11 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		);
 	}
 
-	findBySAMLInResponseTo(inResponseTo: string, options?: FindOptions<IUser>) {
-		return this.find(
+	findBySAMLInResponseTo<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		inResponseTo: string,
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
+		return this.find<T, O>(
 			{
 				'services.saml.inResponseTo': inResponseTo,
 			},
@@ -2521,10 +3058,13 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		);
 	}
 
-	findOneByFreeSwitchExtension<T extends Document = IUser>(freeSwitchExtension: string, options: FindOptions<IUser> = {}) {
-		return this.findOne<T>(
+	findOneBySipExtension<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		sipExtension: string,
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
+		return this.findOne<T, O>(
 			{
-				freeSwitchExtension,
+				sipExtension,
 			},
 			options,
 		);
@@ -2588,6 +3128,12 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		}
 
 		return this.updateOne({ _id }, update);
+	}
+
+	setServiceDataById(_id: IUser['_id'], serviceName: string, serviceData: Record<string, unknown>) {
+		const fields = Object.fromEntries(Object.entries(serviceData).map(([key, value]) => [`services.${serviceName}.${key}`, value]));
+
+		return this.updateOne({ _id }, { $set: fields });
 	}
 
 	setUsername(_id: IUser['_id'], username: string, options?: UpdateOptions) {
@@ -2727,7 +3273,11 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		return this.updateMany(query, update);
 	}
 
-	findActiveNotLoggedInAfterWithRole(latestLastLoginDate: Date, role: IRole['_id'] = 'user', options: FindOptions<IUser> = {}) {
+	findActiveNotLoggedInAfterWithRole<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		latestLastLoginDate: Date,
+		role: IRole['_id'] = 'user',
+		options?: O,
+	): FindCursor<DocumentWithProjection<T, O>> {
 		const neverActive = { lastLogin: { $exists: false }, createdAt: { $lte: latestLastLoginDate } };
 		const idleTooLong = { lastLogin: { $lte: latestLastLoginDate } };
 
@@ -2737,7 +3287,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			roles: role,
 		};
 
-		return this.find(query, options);
+		return this.find<T, O>(query, options);
 	}
 
 	unsetRequirePasswordChange(_id: IUser['_id']) {
@@ -2749,6 +3299,24 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		};
 
 		return this.updateOne({ _id }, update);
+	}
+
+	setPasswordHash(_id: IUser['_id'], passwordHash: string) {
+		return this.updateOne(
+			{ _id },
+			{
+				$set: { 'services.password.bcrypt': passwordHash },
+				$unset: { 'services.password.reset': 1, 'services.password.argon2': 1 },
+			},
+		);
+	}
+
+	setPasswordResetToken(_id: IUser['_id'], tokenRecord: PasswordTokenRecord) {
+		return this.updateOne({ _id }, { $set: { 'services.password.reset': tokenRecord } });
+	}
+
+	setPasswordEnrollToken(_id: IUser['_id'], tokenRecord: PasswordTokenRecord) {
+		return this.updateOne({ _id }, { $set: { 'services.password.enroll': tokenRecord } });
 	}
 
 	resetPasswordAndSetRequirePasswordChange(_id: IUser['_id'], requirePasswordChange: boolean, requirePasswordChangeReason: string) {
@@ -2816,6 +3384,11 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 						},
 					}),
 		};
+		return this.updateOne({ _id }, update);
+	}
+
+	setPhones(_id: IUser['_id'], phones: IUser['phones']) {
+		const update: UpdateFilter<IUser> = phones?.length ? { $set: { phones } } : { $unset: { phones: 1 } };
 		return this.updateOne({ _id }, update);
 	}
 
@@ -2945,7 +3518,7 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 			},
 		}));
 
-		return this.col.bulkWrite(ops);
+		return this.bulkWrite(ops);
 	}
 
 	removeSamlServiceSession(_id: IUser['_id']) {
@@ -2981,6 +3554,20 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		Object.assign(user, data);
 
 		return this.insertOne(user);
+	}
+
+	createIfNotExists({ _id, ...data }: Partial<IUser> & Pick<IUser, '_id'>): Promise<UpdateResult> {
+		return this.updateOne(
+			{ _id },
+			{
+				$setOnInsert: {
+					createdAt: new Date(),
+					avatarOrigin: 'none',
+					...data,
+				},
+			},
+			{ upsert: true },
+		);
 	}
 
 	// REMOVE
@@ -3109,12 +3696,12 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		return this.countDocuments({ active: true, __rooms: rid });
 	}
 
-	async countActiveUsersInDMRoom(rid: string) {
-		const room = await Rooms.findOneById(rid, { projection: { uids: 1 } });
-		if (!room?.uids?.length) {
-			return 0;
-		}
-		return this.countDocuments({ _id: { $in: room.uids }, active: true });
+	countActiveUsersByIds(ids: IUser['_id'][]) {
+		return this.countDocuments({ _id: { $in: ids }, active: true });
+	}
+
+	addEmailVerificationToken(_id: IUser['_id'], tokenRecord: EmailVerificationTokenRecord) {
+		return this.updateOne({ _id }, { $push: { 'services.email.verificationTokens': tokenRecord } });
 	}
 
 	verifyEmailByAddress(_id: IUser['_id'], emailAddress: string) {
@@ -3127,11 +3714,14 @@ export class UsersRaw extends BaseRaw<IUser, DefaultFields<IUser>> implements IU
 		);
 	}
 
-	findOneByEmailVerificationToken<T extends Document = IUser>(token: string, options?: FindOptions<T>) {
+	findOneByEmailVerificationToken<T extends Document = IUser, O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>>(
+		token: string,
+		options?: O,
+	): Promise<DocumentWithProjection<T, O> | null> {
 		const query = {
 			'services.email.verificationTokens.token': token,
 		};
 
-		return this.findOne(query, options);
+		return this.findOne<T, O>(query, options);
 	}
 }

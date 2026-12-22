@@ -10,9 +10,10 @@ import {
 import type { Options, Root } from '@rocket.chat/message-parser';
 import { parse } from '@rocket.chat/message-parser';
 
-import { getMarkdownParserLimit } from './getMarkdownParserLimit';
 import type { AutoTranslateOptions } from '../views/room/MessageList/hooks/useAutoTranslate';
 import { isParsedMessage } from '../views/room/MessageList/lib/isParsedMessage';
+import { getMarkdownParserLimit } from './getMarkdownParserLimit';
+import { toPlainTextRoot } from './toPlainTextRoot';
 
 type WithRequiredProperty<Type, Key extends keyof Type> = Omit<Type, Key> & {
 	[Property in Key]-?: Type[Property];
@@ -114,6 +115,7 @@ export const removePossibleNullMessageValues = <TMessage extends IMessage = IMes
 	attachments,
 	reactions,
 	...message
+	// oxlint-disable-next-line typescript/no-unsafe-return -- rebuilds the message without its null fields; the spread cannot be typed back to TMessage
 }: any): TMessage => ({
 	...message,
 	...(isNotNullOrUndefined(editedBy) && { editedBy }),
@@ -136,11 +138,7 @@ const textToMessageToken = (textOrRoot: string | Root, parseOptions: Options): R
 		return textOrRoot;
 	}
 
-	if (textOrRoot.length > getMarkdownParserLimit()) {
-		return [{ type: 'PARAGRAPH', value: [{ type: 'PLAIN_TEXT', value: textOrRoot }] }];
-	}
-
-	const parsedMessage = parse(textOrRoot, parseOptions);
+	const parsedMessage = textOrRoot.length > getMarkdownParserLimit() ? toPlainTextRoot(textOrRoot) : parse(textOrRoot, parseOptions);
 
 	const parsedMessageCleaned = parsedMessage[0].type !== 'LINE_BREAK' ? parsedMessage : (parsedMessage.slice(1) as Root);
 

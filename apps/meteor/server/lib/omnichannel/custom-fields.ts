@@ -1,10 +1,13 @@
 import type { ILivechatContact, ILivechatCustomField, ILivechatVisitor } from '@rocket.chat/core-typings';
 import { LivechatContacts, LivechatCustomField, LivechatRooms, LivechatVisitors } from '@rocket.chat/models';
 
+import { i18n } from '../../../lib/i18n';
 import { livechatLogger } from './logger';
-import { i18n } from '../../../app/utils/lib/i18n';
 
-export const validateRequiredCustomFields = (customFields: string[], livechatCustomFields: ILivechatCustomField[]) => {
+export const validateRequiredCustomFields = (
+	customFields: string[],
+	livechatCustomFields: Pick<ILivechatCustomField, '_id' | 'required'>[],
+) => {
 	const errors: string[] = [];
 	const requiredCustomFields = livechatCustomFields.filter((field) => field.required);
 
@@ -37,7 +40,7 @@ export async function updateContactsCustomFields(
 			prev.conflictingFields.push({ field: `customFields.${curr.key}`, value: curr.value });
 			return prev;
 		},
-		{} as Record<string, any>,
+		{} as Pick<ILivechatContact, 'conflictingFields'> & { [field: `customFields.${string}`]: string },
 	);
 
 	if (!Object.keys(contactCustomFieldsToUpdate).length) {
@@ -93,7 +96,8 @@ export async function setCustomFields({
 		return 0;
 	}
 
-	return result.modifiedCount;
+	const modifiedCount: number = result.modifiedCount;
+	return modifiedCount;
 }
 
 export async function setMultipleVisitorCustomFields(
@@ -103,14 +107,14 @@ export async function setMultipleVisitorCustomFields(
 		value: string;
 		overwrite: boolean;
 	}[],
-	livechatCustomFields?: ILivechatCustomField[],
+	livechatCustomFields?: Pick<ILivechatCustomField, '_id' | 'required'>[],
 ) {
 	const keys = customFields.map((field) => field.key);
 
 	livechatCustomFields ??= await LivechatCustomField.findByScope('visitor', { projection: { _id: 1, required: 1 } }, false).toArray();
 	validateRequiredCustomFields(keys, livechatCustomFields);
 
-	const matchingCustomFields = livechatCustomFields.filter((field: ILivechatCustomField) => keys.includes(field._id));
+	const matchingCustomFields = livechatCustomFields.filter((field) => keys.includes(field._id));
 	const validCustomFields = customFields.filter((cf) => matchingCustomFields.find((mcf) => cf.key === mcf._id));
 	if (!validCustomFields.length) {
 		return false;

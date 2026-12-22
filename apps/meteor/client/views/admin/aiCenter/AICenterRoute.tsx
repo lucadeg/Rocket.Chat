@@ -1,9 +1,9 @@
 import { useIsPrivilegedSettingsContext, useRouteParameter } from '@rocket.chat/ui-contexts';
 import type { ReactElement } from 'react';
 
+import NotAuthorizedPage from '../../notAuthorized/NotAuthorizedPage';
 import AICenterOverview from './AICenterOverview';
 import AISettingsSection from './AISettingsSection';
-import NotAuthorizedPage from '../../notAuthorized/NotAuthorizedPage';
 
 const AICenterRoute = (): ReactElement => {
 	const hasPermission = useIsPrivilegedSettingsContext();
@@ -19,6 +19,10 @@ const AICenterRoute = (): ReactElement => {
 
 	if (section === 'llm-providers') {
 		return <AISettingsSection section='AI_LLM_Provider' />;
+	}
+
+	if (section === 'mcp') {
+		return <AISettingsSection section='MCP' />;
 	}
 
 	return <AICenterOverview />;

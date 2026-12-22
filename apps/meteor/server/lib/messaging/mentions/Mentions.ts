@@ -4,7 +4,7 @@
  */
 import { isE2EEMessage, type IMessage, type IRoom, type IUser } from '@rocket.chat/core-typings';
 
-import { type MentionsParserArgs, MentionsParser } from '../../../../app/mentions/lib/MentionsParser';
+import { type MentionsParserArgs, MentionsParser } from '../../../../lib/MentionsParser';
 import { extractMentionsFromMessageAST } from '../../messages/extractMentionsFromMessageAST';
 
 type MentionsServerArgs = MentionsParserArgs & {
@@ -14,6 +14,12 @@ type MentionsServerArgs = MentionsParserArgs & {
 	getUser: (u: string) => Promise<IUser | null>;
 	getTotalChannelMembers: (rid: string) => Promise<number>;
 	onMaxRoomMembersExceeded: ({ sender, rid }: { sender: IMessage['u']; rid: string }) => Promise<void>;
+};
+
+const toStoredUsername = (mention: string): string => {
+	const bare = mention.trim().replace(/^@+/, '');
+	const isFederatedUserId = bare.includes(':');
+	return isFederatedUserId ? `@${bare}` : bare;
 };
 
 export class MentionsServer extends MentionsParser {
@@ -59,22 +65,22 @@ export class MentionsServer extends MentionsParser {
 		const mentionsAll: { _id: string; username: string }[] = [];
 		const userMentions = new Set<string>();
 
+		// A message may mention both @all and @here; fetch the member count at
+		// most once per message instead of once per mention.
+		let totalChannelMembers: number | undefined;
+
 		for (const m of mentions) {
-			let mention: string;
-			if (m.includes(':')) {
-				mention = m.trim();
-			} else if (m.startsWith('@')) {
-				mention = m.substring(1);
-			} else {
-				mention = m;
-			}
+			const mention = toStoredUsername(m);
 			if (mention !== 'all' && mention !== 'here') {
 				userMentions.add(mention);
 				continue;
 			}
-			if (this.messageMaxAll() > 0 && (await this.getTotalChannelMembers(rid)) > this.messageMaxAll()) {
-				await this.onMaxRoomMembersExceeded({ sender, rid });
-				continue;
+			if (this.messageMaxAll() > 0) {
+				totalChannelMembers ??= await this.getTotalChannelMembers(rid);
+				if (totalChannelMembers > this.messageMaxAll()) {
+					await this.onMaxRoomMembersExceeded({ sender, rid });
+					continue;
+				}
 			}
 			mentionsAll.push({
 				_id: mention,
@@ -96,6 +102,12 @@ export class MentionsServer extends MentionsParser {
 	}
 
 	async convertMentionsToChannels(channels: string[]): Promise<Pick<IRoom, '_id' | 'name' | 'fname' | 'federated'>[]> {
+		// Most messages don't mention any channel; skip the (empty) database
+		// query entirely in that case. An empty $in matches nothing anyway.
+		if (channels.length === 0) {
+			return [];
+		}
+
 		return this.getChannels(channels.map((c) => (c.startsWith('#') ? c.substring(1) : c)));
 	}
 

@@ -1,7 +1,8 @@
+import { after, before, beforeEach, describe, it } from 'node:test';
+
 import type { Credentials } from '@rocket.chat/api-client';
 import { TeamType, type IIntegration, type IMessage, type IRoom, type ITeam, type IUser } from '@rocket.chat/core-typings';
 import { assert, expect } from 'chai';
-import { after, before, describe, it, beforeEach } from 'mocha';
 
 import { getCredentials, api, request, credentials, apiPrivateChannelName } from '../../data/api-data';
 import { pinMessage, starMessage, sendMessage, updateMessage } from '../../data/chat.helper';
@@ -9,7 +10,7 @@ import { CI_MAX_ROOMS_PER_GUEST as maxRoomsPerGuest } from '../../data/constants
 import { createGroup, deleteGroup } from '../../data/groups.helper';
 import { createIntegration, removeIntegration } from '../../data/integration.helper';
 import { updatePermission, updateSetting } from '../../data/permissions.helper';
-import { createRoom, deleteRoom } from '../../data/rooms.helper';
+import { createRoom, deleteRoom, getRoomMembers } from '../../data/rooms.helper';
 import { createTeam, deleteTeam } from '../../data/teams.helper';
 import { testFileUploads } from '../../data/uploads.helper';
 import { adminUsername, password } from '../../data/user';
@@ -36,7 +37,7 @@ describe('[Groups]', () => {
 		name: string;
 	};
 
-	before((done) => getCredentials(done));
+	before((_t, done) => getCredentials(done));
 
 	before(async () => {
 		await request
@@ -104,12 +105,9 @@ describe('[Groups]', () => {
 		});
 
 		describe('guest users', () => {
-			it('should not add guest users to more rooms than defined in the license', async function () {
-				// TODO this is not the right way to do it. We're doing this way for now just because we have separate CI jobs for EE and CE,
-				// ideally we should have a single CI job that adds a license and runs both CE and EE tests.
-				if (!process.env.IS_EE) {
-					this.skip();
-				}
+			// TODO this is not the right way to do it. We're doing this way for now just because we have separate CI jobs for EE and CE,
+			// ideally we should have a single CI job that adds a license and runs both CE and EE tests.
+			it('should not add guest users to more rooms than defined in the license', { skip: !process.env.IS_EE }, async () => {
 				const promises = [];
 
 				for (let i = 0; i < maxRoomsPerGuest; i++) {
@@ -220,7 +218,7 @@ describe('[Groups]', () => {
 						},
 					})
 					.expect('Content-Type', 'application/json')
-					.expect(400)
+					.expect(403)
 					.expect((res) => {
 						expect(res.body).to.have.property('success', false);
 						expect(res.body).to.have.property('error').that.is.a('string');
@@ -276,6 +274,109 @@ describe('[Groups]', () => {
 			});
 		});
 
+		describe('E2E forced encryption for private rooms', () => {
+			const createdRoomIds: IRoom['_id'][] = [];
+
+			before(async () => {
+				await Promise.all([updateSetting('E2E_Enable', true), updateSetting('E2E_Force_Encryption_For_Private_Rooms', true)]);
+			});
+
+			after(async () => {
+				await Promise.all([
+					updateSetting('E2E_Enable', false),
+					updateSetting('E2E_Force_Encryption_For_Private_Rooms', false),
+					...createdRoomIds.map((roomId) => deleteRoom({ type: 'p', roomId })),
+				]);
+			});
+
+			it('should reject creating a private room with encrypted=false when private room encryption is forced', async () => {
+				await request
+					.post(api('groups.create'))
+					.set(credentials)
+					.send({
+						name: `forced-unencrypted-${apiPrivateChannelName}`,
+						extraData: {
+							encrypted: false,
+						},
+					})
+					.expect('Content-Type', 'application/json')
+					.expect(400)
+					.expect((res) => {
+						expect(res.body).to.have.property('success', false);
+						expect(res.body).to.have.property('errorType', 'error-encrypted-private-rooms-enforced');
+					});
+			});
+
+			it('should create an encrypted private room when encrypted is omitted and private room encryption is forced', async () => {
+				await request
+					.post(api('groups.create'))
+					.set(credentials)
+					.send({
+						name: `forced-default-${apiPrivateChannelName}`,
+					})
+					.expect('Content-Type', 'application/json')
+					.expect(200)
+					.expect((res) => {
+						if (res.body.group?._id) {
+							createdRoomIds.push(res.body.group._id);
+						}
+						expect(res.body).to.have.property('success', true);
+						expect(res.body).to.have.nested.property('group.t', 'p');
+						expect(res.body).to.have.nested.property('group.encrypted', true);
+					});
+			});
+
+			it('should allow creating a private room with encrypted=true when private room encryption is forced', async () => {
+				await request
+					.post(api('groups.create'))
+					.set(credentials)
+					.send({
+						name: `forced-encrypted-${apiPrivateChannelName}`,
+						extraData: {
+							encrypted: true,
+						},
+					})
+					.expect('Content-Type', 'application/json')
+					.expect(200)
+					.expect((res) => {
+						if (res.body.group?._id) {
+							createdRoomIds.push(res.body.group._id);
+						}
+						expect(res.body).to.have.property('success', true);
+						expect(res.body).to.have.nested.property('group.t', 'p');
+						expect(res.body).to.have.nested.property('group.encrypted', true);
+					});
+			});
+
+			it('should not enforce encryption on federated private rooms', async () => {
+				// Federated rooms do not support E2EE, so the forced-encryption policy exempts them.
+				// Depending on the environment the creation may still fail further down the pipeline
+				// (federation unavailable), but it must never fail with the forced-encryption error,
+				// and if it succeeds the room must not have been force-encrypted.
+				await request
+					.post(api('groups.create'))
+					.set(credentials)
+					.send({
+						name: `forced-federated-${apiPrivateChannelName}`,
+						extraData: {
+							broadcast: false,
+							encrypted: false,
+							federated: true,
+						},
+					})
+					.expect('Content-Type', 'application/json')
+					.expect((res) => {
+						if (res.body.group?._id) {
+							createdRoomIds.push(res.body.group._id);
+						}
+						expect(res.body).to.not.have.property('errorType', 'error-encrypted-private-rooms-enforced');
+						if (res.body.success) {
+							expect(res.body).to.not.have.nested.property('group.encrypted', true);
+						}
+					});
+			});
+		});
+
 		it(`should fail when trying to use an existing room's name`, async () => {
 			await request
 				.post(api('groups.create'))
@@ -315,10 +416,10 @@ describe('[Groups]', () => {
 					name: `team-group-${Date.now()}`,
 					extraData: { teamId },
 				})
-				.expect(400)
+				.expect(403)
 				.expect((res) => {
 					expect(res.body).to.have.property('success', false);
-					expect(res.body).to.have.property('errorType', 'error-not-allowed');
+					expect(res.body).to.have.property('errorType', 'error-forbidden');
 				});
 		});
 	});
@@ -328,7 +429,7 @@ describe('[Groups]', () => {
 
 		const newGroupInfoName = `info-private-channel-test-${Date.now()}`;
 
-		before('creating new group...', async () => {
+		before(async () => {
 			await request
 				.post(api('groups.create'))
 				.set(credentials)
@@ -342,7 +443,7 @@ describe('[Groups]', () => {
 				});
 		});
 
-		after('deleting group...', async () => {
+		after(async () => {
 			await request
 				.post(api('groups.delete'))
 				.set(credentials)
@@ -511,12 +612,10 @@ describe('[Groups]', () => {
 				{
 					rid: testGroup._id,
 					msg: `@${firstUser.username} youre being mentioned`,
-					mentions: [{ username: firstUser.username, _id: firstUser._id, name: firstUser.name }],
 				},
 				{
 					rid: testGroup._id,
 					msg: `@${secondUser.username} youre being mentioned`,
-					mentions: [{ username: secondUser.username, _id: secondUser._id, name: secondUser.name }],
 				},
 				{
 					rid: testGroup._id,
@@ -941,10 +1040,8 @@ describe('[Groups]', () => {
 					.expect(200),
 				updatePermission('kick-user-from-any-p-room', []),
 				updatePermission('remove-user', ['admin', 'owner', 'moderator']),
-				deleteUser(testUserModerator),
-				deleteUser(testUserOwner),
-				deleteUser(testUserMember),
 			]);
+			await Promise.all([deleteUser(testUserModerator), deleteUser(testUserOwner), deleteUser(testUserMember)]);
 		});
 
 		it("should return an error when user is not a member of the group and doesn't have permission", async () => {
@@ -1020,10 +1117,10 @@ describe('[Groups]', () => {
 				})
 				.expect('Content-Type', 'application/json')
 
-				.expect(400)
+				.expect(403)
 				.expect((res) => {
 					expect(res.body).to.have.property('success', false);
-					expect(res.body).to.have.property('errorType', 'error-not-allowed');
+					expect(res.body).to.have.property('errorType', 'error-forbidden');
 				});
 		});
 
@@ -1529,28 +1626,30 @@ describe('[Groups]', () => {
 			};
 		};
 
-		it('should return an error if no query', () =>
-			request
+		it("should return an error if '_id' is missing", async () => {
+			await request
 				.get(api('groups.online'))
 				.set(credentials)
 				.expect('Content-Type', 'application/json')
 				.expect(400)
 				.expect((res) => {
 					expect(res.body).to.have.property('success', false);
-					expect(res.body).to.have.property('error', 'Invalid query');
-				}));
+				});
+		});
 
-		it('should return an error if passing an empty query', () =>
-			request
+		it("should reject the removed 'query' parameter even alongside a valid '_id'", async () => {
+			const { testUserCredentials, room } = await createUserAndChannel();
+
+			await request
 				.get(api('groups.online'))
-				.set(credentials)
-				.query('query={}')
+				.set(testUserCredentials)
+				.query({ _id: room._id, query: '{}' })
 				.expect('Content-Type', 'application/json')
 				.expect(400)
 				.expect((res) => {
 					expect(res.body).to.have.property('success', false);
-					expect(res.body).to.have.property('error', 'Invalid query');
-				}));
+				});
+		});
 
 		it('should return an array with online members', async () => {
 			const { testUser, testUserCredentials, room } = await createUserAndChannel();
@@ -1593,10 +1692,10 @@ describe('[Groups]', () => {
 				.query({
 					_id: room._id,
 				})
-				.expect(400)
+				.expect(403)
 				.expect((res) => {
 					expect(res.body).to.have.property('success', false);
-					expect(res.body).to.have.property('errorType', 'error-not-allowed');
+					expect(res.body).to.have.property('errorType', 'error-forbidden');
 				});
 		});
 	});
@@ -1672,13 +1771,14 @@ describe('[Groups]', () => {
 				.expect(403)
 				.expect((res) => {
 					expect(res.body).to.have.property('success', false);
-					expect(res.body).to.have.property('error', 'User does not have the permissions required for this action [error-unauthorized]');
+					expect(res.body).to.have.property('errorType', 'error-forbidden');
 				});
 		});
 	});
 
 	describe('/groups.counters', () => {
 		let room: IRoom;
+		let user1Room: IRoom;
 		let user1: IUser;
 		let user2: IUser;
 		let user1Creds: { 'X-Auth-Token': string; 'X-User-Id': string };
@@ -1697,11 +1797,13 @@ describe('[Groups]', () => {
 					members: [user1.username as string, user2.username as string],
 				})
 			).body.group;
+			user1Room = (await createRoom({ type: 'p', name: `counters-user1-${Date.now()}`, credentials: user1Creds })).body.group;
 		});
 
 		after(async () => {
 			// Delete room first
 			await deleteRoom({ type: 'p', roomId: room._id });
+			await request.post(api('groups.delete')).set(user1Creds).send({ roomId: user1Room._id }).expect(200);
 			// Then delete users
 			await Promise.all([deleteUser(user1), deleteUser(user2)]);
 		});
@@ -1712,7 +1814,8 @@ describe('[Groups]', () => {
 				.expect('Content-Type', 'application/json')
 				.expect(401)
 				.expect((res) => {
-					expect(res.body).to.have.property('status', 'error');
+					expect(res.body).to.have.property('success', false);
+					expect(res.body).to.have.property('error', 'You must be logged in to do this.');
 				});
 		});
 
@@ -1743,6 +1846,17 @@ describe('[Groups]', () => {
 					expect(res.body).to.have.property('latest');
 					expect(res.body).to.have.property('joined', true);
 				});
+		});
+
+		it('should return the counters of another user to an admin', async () => {
+			const res = await request
+				.get(api('groups.counters'))
+				.set(credentials)
+				.query({ roomId: user1Room._id, userId: user1._id })
+				.expect(200);
+
+			expect(res.body).to.include({ joined: true, members: 1 });
+			expect(res.body.unreads).to.be.a('number');
 		});
 
 		it('should not include deactivated users in members count', async () => {
@@ -1895,7 +2009,7 @@ describe('[Groups]', () => {
 				.expect(403)
 				.expect((res) => {
 					expect(res.body).to.have.property('success', false);
-					expect(res.body).to.have.property('error', 'User does not have the permissions required for this action [error-unauthorized]');
+					expect(res.body).to.have.property('errorType', 'error-forbidden');
 				});
 		});
 	});
@@ -1916,18 +2030,80 @@ describe('[Groups]', () => {
 		});
 	});
 
-	describe.skip('/groups.leave', () => {
-		it('should allow the user to leave the group', async () => {
+	describe('/groups.leave', () => {
+		let leaver: TestUser<IUser>;
+		let leaverCredentials: Credentials;
+		let leftGroup: IRoom;
+
+		before(async () => {
+			leaver = await createUser();
+			leaverCredentials = await login(leaver.username, password);
+			leftGroup = (await createRoom({ type: 'p', name: `group.leave.${Date.now()}`, members: [leaver.username] })).body.group;
+		});
+
+		after(() => Promise.all([deleteRoom({ type: 'p', roomId: leftGroup._id }), deleteUser(leaver)]));
+
+		it('should allow the user to leave the group, who is then no longer a member', async () => {
 			const res = await request
 				.post(api('groups.leave'))
-				.set(credentials)
+				.set(leaverCredentials)
 				.send({
-					roomId: group._id,
+					roomId: leftGroup._id,
 				})
 				.expect('Content-Type', 'application/json')
 				.expect(200);
 
 			expect(res.body).to.have.property('success', true);
+			const { members } = await getRoomMembers(leftGroup._id);
+			expect(members.map(({ username }) => username)).to.not.include(leaver.username);
+		});
+	});
+
+	describe('/groups.invite refusals', () => {
+		let inviter: TestUser<IUser>;
+		let invitee: TestUser<IUser>;
+		let inviterCredentials: Credentials;
+		let joinedGroup: IRoom;
+		let otherGroup: IRoom;
+
+		const inviteAs = (roomId: IRoom['_id']) =>
+			request.post(api('groups.invite')).set(inviterCredentials).send({ roomId, userId: invitee._id }).expect(403);
+
+		const memberUsernames = async (roomId: IRoom['_id']) => (await getRoomMembers(roomId)).members.map(({ username }) => username);
+
+		before(async () => {
+			[inviter, invitee] = await Promise.all([createUser(), createUser()]);
+			inviterCredentials = await login(inviter.username, password);
+			[joinedGroup, otherGroup] = await Promise.all([
+				createRoom({ type: 'p', name: `group.invite.joined.${Date.now()}`, members: [inviter.username] }).then((res) => res.body.group),
+				createRoom({ type: 'p', name: `group.invite.other.${Date.now()}` }).then((res) => res.body.group),
+			]);
+		});
+
+		after(() =>
+			Promise.all([
+				updatePermission('add-user-to-joined-room', ['admin', 'owner', 'moderator']),
+				deleteRoom({ type: 'p', roomId: joinedGroup._id }),
+				deleteRoom({ type: 'p', roomId: otherGroup._id }),
+				deleteUser(inviter),
+				deleteUser(invitee),
+			]),
+		);
+
+		it('should refuse an invite from a member without permission to add users', async () => {
+			const res = await inviteAs(joinedGroup._id);
+
+			expect(res.body).to.have.property('errorType', 'error-forbidden');
+			expect(await memberUsernames(joinedGroup._id)).to.not.include(invitee.username);
+		});
+
+		it('should refuse an invite from a user who is not a member of the group', async () => {
+			await updatePermission('add-user-to-joined-room', ['admin', 'owner', 'moderator', 'user']);
+
+			const res = await inviteAs(otherGroup._id);
+
+			expect(res.body).to.have.property('errorType', 'error-forbidden');
+			expect(await memberUsernames(otherGroup._id)).to.not.include(invitee.username);
 		});
 	});
 
@@ -2029,9 +2205,9 @@ describe('[Groups]', () => {
 				}),
 			);
 			await deleteTeam(credentials, team.name);
-			await deleteUser(testUser);
 			await updatePermission('create-c', ['admin', 'user']);
 			await updatePermission('create-team-channel', ['admin', 'owner', 'moderator']);
+			await deleteUser(testUser, { confirmRelinquish: true });
 		});
 
 		it('should change the type of the group to a channel', async () => {
@@ -2128,7 +2304,7 @@ describe('[Groups]', () => {
 		let cfchannel: IRoom;
 		let groupWithoutCustomFields: IRoom;
 
-		before('create group with customFields', async () => {
+		before(async () => {
 			const customFields = { field0: 'value0' };
 
 			await request
@@ -2153,7 +2329,7 @@ describe('[Groups]', () => {
 				});
 		});
 
-		after('delete group with customFields', async () => {
+		after(async () => {
 			await request
 				.post(api('groups.delete'))
 				.set(credentials)
@@ -2284,7 +2460,7 @@ describe('[Groups]', () => {
 					expect(res.body).to.have.not.nested.property('group.customFields.field4', 'value4');
 				});
 		});
-		it('set customFields as a string -> should return 400', (done) => {
+		it('set customFields as a string -> should return 400', (_t, done) => {
 			const customFields = '';
 
 			void request
@@ -2363,10 +2539,9 @@ describe('[Groups]', () => {
 			testModeratorTeamGroup = teamModeratorGroupResponse.body.group;
 		});
 		after(async () => {
-			await deleteUser(invitedUser);
-			await deleteUser(moderatorUser);
 			await updatePermission('create-team-group', ['admin', 'owner', 'moderator']);
 			await updatePermission('delete-team-group', ['admin', 'owner', 'moderator']);
+			await Promise.all([deleteUser(invitedUser, { confirmRelinquish: true }), deleteUser(moderatorUser)]);
 		});
 		it('should succesfully delete a group', async () => {
 			await request
@@ -2403,11 +2578,11 @@ describe('[Groups]', () => {
 					roomName: testTeamGroup.name,
 				})
 				.expect('Content-Type', 'application/json')
-				.expect(400)
+				.expect(403)
 				.expect((res) => {
 					expect(res.body).to.have.property('success', false);
 					expect(res.body).to.have.a.property('error');
-					expect(res.body).to.have.a.property('errorType', 'error-not-allowed');
+					expect(res.body).to.have.a.property('errorType', 'error-forbidden');
 				});
 		});
 		it(`should fail deleting a team's group when member has the necessary permission in the team, but not in the deleted room`, async () => {
@@ -2742,7 +2917,7 @@ describe('[Groups]', () => {
 			expect(res.body).to.have.a.property('success', true);
 		});
 
-		it('should fail to convert group without the required parameters', (done) => {
+		it('should fail to convert group without the required parameters', (_t, done) => {
 			void request.post(api('groups.convertToTeam')).set(credentials).send({}).expect(400).end(done);
 		});
 

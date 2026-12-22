@@ -1,12 +1,11 @@
 name: Rocket.Chat Issue Dedupe
 
 on:
-  issues:
-    types: [opened]
+  # Automatic triggers removed; invoke through FounderOS/Admin Gate.
   workflow_dispatch:
     inputs:
       issue_number:
-        description: 'Issue number to process for duplicate detection'
+        description: Issue number to process for duplicate detection
         required: true
         type: string
 

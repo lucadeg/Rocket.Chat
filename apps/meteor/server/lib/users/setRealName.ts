@@ -1,10 +1,9 @@
 import { api } from '@rocket.chat/core-services';
 import type { IUser } from '@rocket.chat/core-typings';
 import type { Updater } from '@rocket.chat/models';
-import { Users } from '@rocket.chat/models';
+import { onceTransactionCommitedSuccessfully, Users } from '@rocket.chat/models';
 import type { ClientSession } from 'mongodb';
 
-import { onceTransactionCommitedSuccessfully } from '../../database/utils';
 import { settings } from '../../settings';
 
 export const setRealName = async function (
@@ -20,14 +19,14 @@ export const setRealName = async function (
 		return;
 	}
 
-	const user = fullUser || (await Users.findOneById(userId, { session }));
+	const user = fullUser || (await Users.findOneById<IUser>(userId, { session }));
 
 	if (!user) {
 		return;
 	}
 
 	// User already has desired name, return
-	if (user.name && user.name.trim() === name) {
+	if (user.name?.trim() === name) {
 		return user;
 	}
 

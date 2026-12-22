@@ -4,13 +4,13 @@ import { Emitter } from '@rocket.chat/emitter';
 import type { ISettingsModel } from '@rocket.chat/model-typings';
 import { isEqual } from 'underscore';
 
+import { SystemLogger } from '../lib/logger/system';
 import type { ICachedSettings } from './CachedSettings';
 import { getSettingDefaults } from './functions/getSettingDefaults';
 import { overrideSetting } from './functions/overrideSetting';
 import { overwriteSetting } from './functions/overwriteSetting';
 import { registerSettingSchema } from './functions/settingSchemas';
 import { validateSetting } from './functions/validateSetting';
-import { SystemLogger } from '../lib/logger/system';
 
 const blockedSettings = new Set<string>();
 const hiddenSettings = new Set<string>();
@@ -34,9 +34,12 @@ const IS_DEVELOPMENT = process.env.NODE_ENV === 'development';
  * @deprecated
  * please do not use event emitter to mutate values
  */
+/** The fields the enterprise value-masking listener needs; `fetchSettings` projects exactly these. */
+export type FetchedSetting = Pick<ISetting, '_id' | 'value' | 'enterprise' | 'invalidValue' | 'modules'>;
+
 export const SettingsEvents = new Emitter<{
 	'store-setting-value': [ISetting, { value: SettingValue }];
-	'fetch-settings': ISetting[];
+	'fetch-settings': FetchedSetting[];
 	'remove-setting-value': ISetting;
 }>();
 
@@ -101,18 +104,7 @@ export class SettingsRegistry {
 		this.model = model;
 	}
 
-	/*
-	 * Add a setting
-	 */
-	async add(_id: string, value: SettingValue, { sorter, section, group, schema, ...options }: ISettingAddOptions = {}): Promise<void> {
-		if (!_id || value == null) {
-			throw new Error('Invalid arguments');
-		}
-
-		if (schema) {
-			registerSettingSchema(_id, schema);
-		}
-
+	private resolveSorter(sorter: ISettingAddOptions['sorter'], group: ISettingAddOptions['group'], section: ISettingAddOptions['section']) {
 		const sorterKey = group && section ? `${group}_${section}` : group;
 
 		if (sorterKey && this._sorter[sorterKey] == null) {
@@ -126,12 +118,27 @@ export class SettingsRegistry {
 			this._sorter[sorterKey] = this._sorter[sorterKey] ?? -1;
 		}
 
+		return sorter ?? (sorterKey?.length && this._sorter[sorterKey]++);
+	}
+
+	/*
+	 * Add a setting
+	 */
+	async add(_id: string, value: SettingValue, { sorter, section, group, schema, ...options }: ISettingAddOptions = {}): Promise<void> {
+		if (!_id || value == null) {
+			throw new Error('Invalid arguments');
+		}
+
+		if (schema) {
+			registerSettingSchema(_id, schema);
+		}
+
 		const settingFromCode = getSettingDefaults(
 			{
 				_id,
 				type: 'string',
 				value,
-				sorter: sorter ?? (sorterKey?.length && this._sorter[sorterKey]++),
+				sorter: this.resolveSorter(sorter, group, section),
 				group,
 				section,
 				...options,
@@ -155,15 +162,20 @@ export class SettingsRegistry {
 		try {
 			validateSetting(settingFromCode._id, settingFromCode.type, settingFromCode.value);
 		} catch (e) {
-			IS_DEVELOPMENT && SystemLogger.error({ msg: 'Invalid setting code', _id, err: e as Error });
+			if (IS_DEVELOPMENT) {
+				SystemLogger.error({ msg: 'Invalid setting code', _id, err: e as Error });
+			}
 		}
 
 		const isOverwritten = settingFromCode !== settingFromCodeOverwritten || (settingStored && settingStored !== settingStoredOverwritten);
 
 		const { _id: _, ...settingProps } = settingFromCodeOverwritten;
 
-		if (settingStored && !compareSettings(settingStored, settingFromCodeOverwritten)) {
-			const { value: _value, ...settingOverwrittenProps } = settingFromCodeOverwritten;
+		const isAction = settingFromCodeOverwritten.type === 'action';
+		const hasStaleActionValue = isAction && settingStored && !isEqual(settingStored.value, settingFromCodeOverwritten.value);
+
+		if (settingStored && (hasStaleActionValue || !compareSettings(settingStored, settingFromCodeOverwritten))) {
+			const { value, ...settingOverwrittenProps } = settingFromCodeOverwritten;
 
 			const overwrittenKeys = Object.keys(settingFromCodeOverwritten);
 			const removedKeys = Object.keys(settingStored).filter((key) => !['_updatedAt'].includes(key) && !overwrittenKeys.includes(key));
@@ -171,8 +183,10 @@ export class SettingsRegistry {
 			const updatedProps = (() => {
 				return {
 					...settingOverwrittenProps,
-					...(settingStoredOverwritten &&
-						settingStored.value !== settingStoredOverwritten.value && { value: settingStoredOverwritten.value }),
+					...(isAction
+						? { value }
+						: settingStoredOverwritten &&
+							settingStored.value !== settingStoredOverwritten.value && { value: settingStoredOverwritten.value }),
 				};
 			})();
 
@@ -199,7 +213,9 @@ export class SettingsRegistry {
 			try {
 				validateSetting(settingFromCode._id, settingFromCode.type, settingStored?.value);
 			} catch (e) {
-				IS_DEVELOPMENT && SystemLogger.error({ msg: 'Invalid setting stored', _id, err: e as Error });
+				if (IS_DEVELOPMENT) {
+					SystemLogger.error({ msg: 'Invalid setting stored', _id, err: e as Error });
+				}
 			}
 			return;
 		}
@@ -208,9 +224,9 @@ export class SettingsRegistry {
 
 		const setting = isOverwritten ? settingFromCodeOverwritten : settingOverwrittenDefault;
 
-		await this.model.insertOne(setting); // no need to emit unless we remove the oplog
+		const storedSetting = await this.model.insertIfNotExists(setting);
 
-		this.store.set(setting);
+		this.store.set(storedSetting ?? setting);
 	}
 
 	/*
@@ -232,8 +248,8 @@ export class SettingsRegistry {
 
 		if (!this.store.has(_id)) {
 			options.ts = new Date();
-			this.store.set(options as ISetting);
-			await this.model.insertOne(options as ISetting);
+			const storedGroup = await this.model.insertIfNotExists(options as ISetting);
+			this.store.set(storedGroup ?? (options as ISetting));
 		}
 
 		if (!callback) {
@@ -290,7 +306,7 @@ export class SettingsRegistry {
 			{
 				$set: settingProps,
 				...(removedKeys?.length && {
-					$unset: removedKeys.reduce((unset, key) => ({ ...unset, [key]: 1 }), {}),
+					$unset: Object.fromEntries(removedKeys.map((key) => [key, 1])),
 				}),
 			},
 			{ upsert: true },

@@ -9,10 +9,12 @@ import { useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { hasAtLeastOnePermission } from '../../../../app/authorization/client';
-import { emoji } from '../../../../app/emoji/client';
-import { slashCommands } from '../../../../app/utils/client';
+import { normalizeUsername } from '../../../../lib/utils/normalizeUsername';
+import { hasAtLeastOnePermission } from '../../../lib/authorization';
+import { pipe } from '../../../lib/cachedStores/pipe';
+import { emoji } from '../../../lib/emoji';
 import { cannedResponsesQueryKeys } from '../../../lib/queryKeys';
+import { slashCommands } from '../../../lib/slashCommand';
 import { Messages, Subscriptions } from '../../../stores';
 import ComposerBoxPopupCannedResponse from '../composer/ComposerBoxPopupCannedResponse';
 import type { ComposerBoxPopupEmojiProps } from '../composer/ComposerBoxPopupEmoji';
@@ -26,8 +28,6 @@ import type { ComposerBoxPopupUserProps } from '../composer/ComposerBoxPopupUser
 import type { ComposerPopupContextValue, ComposerPopupOption } from '../contexts/ComposerPopupContext';
 import { ComposerPopupContext, createMessageBoxPopupConfig } from '../contexts/ComposerPopupContext';
 import useCannedResponsesQuery from './hooks/useCannedResponsesQuery';
-import { normalizeUsername } from '../../../../lib/utils/normalizeUsername';
-import { pipe } from '../../../lib/cachedStores/pipe';
 
 const getToneRegexes = () => {
 	const exactFinalTone = new RegExp('^tone[1-5](?:-[1-5])?:*$');
@@ -56,7 +56,7 @@ export type ComposerPopupProviderProps = {
 	room: IRoom;
 };
 
-const getLastRecentUsers = (rid: string, uid: string) => {
+const getLastRecentUsers = (rid: string, uid: string | undefined) => {
 	const uniqueUsers = new Map<
 		string,
 		{
@@ -114,7 +114,7 @@ const ComposerPopupProvider = ({ children, room }: ComposerPopupProviderProps) =
 					const filterRegex = filter && new RegExp(escapeRegExp(filter), 'i');
 					const items: ComposerBoxPopupUserProps[] = [];
 
-					const roomMessageUsers = getLastRecentUsers(rid, uid!)
+					const roomMessageUsers = getLastRecentUsers(rid, uid)
 						.filter((u) => {
 							if (!filterRegex) return true;
 							return filterRegex.test(u.username) || (u.name && filterRegex.test(u.name));
@@ -150,7 +150,7 @@ const ComposerPopupProvider = ({ children, room }: ComposerPopupProviderProps) =
 				},
 				getItemsFromServer: async (filter: string) => {
 					const filterRegex = filter && new RegExp(escapeRegExp(filter), 'i');
-					const usernames = getLastRecentUsers(rid, uid!)
+					const usernames = getLastRecentUsers(rid, uid)
 						.filter((u) => {
 							if (!filterRegex) return true;
 							return filterRegex.test(u.username) || (u.name && filterRegex.test(u.name));
@@ -195,8 +195,8 @@ const ComposerPopupProvider = ({ children, room }: ComposerPopupProviderProps) =
 					const predicate = (record: SubscriptionWithRoom): boolean =>
 						Boolean(
 							(record.fname?.match(filterRegex) || record.name?.match(filterRegex)) &&
-								!record.federated &&
-								(record.t === 'c' || record.t === 'p'),
+							!record.federated &&
+							(record.t === 'c' || record.t === 'p'),
 						);
 
 					const records = transform(Subscriptions.state.filter(predicate));

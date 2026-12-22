@@ -1,13 +1,14 @@
 import { type IThreadMainMessage } from '@rocket.chat/core-typings';
+import { toPlainText } from '@rocket.chat/message-parser';
 import { MessageTypes } from '@rocket.chat/message-types';
 import { escapeHTML } from '@rocket.chat/tools';
 import { useUser, useSetting } from '@rocket.chat/ui-contexts';
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { emojiParser } from '../../../../../../app/emoji/client/emojiParser';
-import { filterMarkdown } from '../../../../../../app/markdown/lib/markdown';
-import { MentionsParser } from '../../../../../../app/mentions/lib/MentionsParser';
+import { filterMarkdown } from '../../../../../../lib/markdown/parser/filtered/filtered';
+import { MentionsParser } from '../../../../../../lib/MentionsParser';
+import { emojiParser } from '../../../../../lib/emoji/emojiParser';
 
 export const useNormalizedThreadTitleHtml = (mainMessage: IThreadMainMessage) => {
 	const { t } = useTranslation();
@@ -20,7 +21,7 @@ export const useNormalizedThreadTitleHtml = (mainMessage: IThreadMainMessage) =>
 		const messageType = MessageTypes.getType(message);
 
 		if (message.msg) {
-			const filteredMessage = filterMarkdown(escapeHTML(message.msg));
+			const filteredMessage = message.md ? escapeHTML(toPlainText(message.md)) : filterMarkdown(escapeHTML(message.msg));
 			if (!message.channels && !message.mentions) {
 				return filteredMessage;
 			}

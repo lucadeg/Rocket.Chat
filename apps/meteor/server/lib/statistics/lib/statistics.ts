@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 
 import { Analytics, Team, VideoConf, Presence } from '@rocket.chat/core-services';
-import type { IRoom, IStats, ISetting } from '@rocket.chat/core-typings';
+import type { IStats, ISetting } from '@rocket.chat/core-typings';
 import { UserStatus } from '@rocket.chat/core-typings';
 import { License } from '@rocket.chat/license';
 import {
@@ -28,23 +28,22 @@ import {
 	Users,
 	LivechatRooms,
 	AbacAttributes,
+	readSecondaryPreferred,
 } from '@rocket.chat/models';
-import { MongoInternals } from 'meteor/mongo';
 import moment from 'moment';
 
-import { getAppsStatistics } from './getAppsStatistics';
-import { getContactVerificationStatistics } from './getContactVerificationStatistics';
-import { getStatistics as getEnterpriseStatistics } from './getEEStatistics';
-import { getImporterStatistics } from './getImporterStatistics';
-import { getServicesStatistics } from './getServicesStatistics';
-import { Info } from '../../../../app/utils/rocketchat.info';
-import { readSecondaryPreferred } from '../../../database/readSecondaryPreferred';
+import { Info } from '../../../../rocketchat.info';
 import { getMatrixFederationStatistics } from '../../../services/federation/infrastructure/rocket-chat/adapters/Statistics';
 import { settings } from '../../../settings';
 import { isRunningMs } from '../../isRunningMs';
 import { getControl } from '../../migrations';
 import { getMongoInfo } from '../../utils/functions/getMongoInfo';
 import { getSettingsStatistics } from '../getSettingsStatistics';
+import { getAppsStatistics } from './getAppsStatistics';
+import { getContactVerificationStatistics } from './getContactVerificationStatistics';
+import { getStatistics as getEnterpriseStatistics } from './getEEStatistics';
+import { getImporterStatistics } from './getImporterStatistics';
+import { getServicesStatistics } from './getServicesStatistics';
 
 const getUserLanguages = async (totalUsers: number): Promise<{ [key: string]: number }> => {
 	const result = await Users.getUserLanguages();
@@ -64,17 +63,15 @@ const getUserLanguages = async (totalUsers: number): Promise<{ [key: string]: nu
 	return languages;
 };
 
-const { db } = MongoInternals.defaultRemoteCollectionDriver().mongo;
-
 export const statistics = {
 	get: async (): Promise<IStats> => {
-		const readPreference = readSecondaryPreferred(db);
+		const readPreference = readSecondaryPreferred();
 
 		const statistics = {} as IStats;
 		const statsPms = [];
 
 		// Setup Wizard
-		const [organizationType, industry, size, country, language, serverType, registerServer] = await Promise.all([
+		const [organizationType, industry, size, country, language, serverType, registerServer] = [
 			settings.get<string>('Organization_Type'),
 			settings.get<string>('Industry'),
 			settings.get<string>('Size'),
@@ -82,7 +79,7 @@ export const statistics = {
 			settings.get<string>('Language'),
 			settings.get<string>('Server_Type'),
 			settings.get<boolean>('Register_Server'),
-		]);
+		];
 
 		statistics.wizard = {
 			organizationType,
@@ -192,10 +189,10 @@ export const statistics = {
 		);
 
 		// Number of custom fields
-		statsPms.push((statistics.totalCustomFields = await LivechatCustomField.estimatedDocumentCount()));
+		statistics.totalCustomFields = await LivechatCustomField.estimatedDocumentCount();
 
 		// Number of public custom fields
-		statsPms.push((statistics.totalLivechatPublicCustomFields = await LivechatCustomField.countDocuments({ public: true })));
+		statistics.totalLivechatPublicCustomFields = await LivechatCustomField.countDocuments({ public: true });
 
 		// Livechat Automatic forwarding feature enabled
 		statistics.livechatAutomaticForwardingUnansweredChats = settings.get<number>('Livechat_auto_transfer_chat_timeout') !== 0;
@@ -278,36 +275,33 @@ export const statistics = {
 
 		// Message statistics
 		const channels = await Rooms.findByType('c', { projection: { msgs: 1, prid: 1 } }).toArray();
-		const totalChannelDiscussionsMessages = channels.reduce(function _countChannelDiscussionsMessages(num: number, room: IRoom) {
+		const totalChannelDiscussionsMessages = channels.reduce(function _countChannelDiscussionsMessages(num: number, room) {
 			return num + (room.prid ? room.msgs : 0);
 		}, 0);
 		statistics.totalChannelMessages =
-			channels.reduce(function _countChannelMessages(num: number, room: IRoom) {
+			channels.reduce(function _countChannelMessages(num: number, room) {
 				return num + room.msgs;
 			}, 0) - totalChannelDiscussionsMessages;
 
 		const privateGroups = await Rooms.findByType('p', { projection: { msgs: 1, prid: 1 } }).toArray();
-		const totalPrivateGroupsDiscussionsMessages = privateGroups.reduce(function _countPrivateGroupsDiscussionsMessages(
-			num: number,
-			room: IRoom,
-		) {
+		const totalPrivateGroupsDiscussionsMessages = privateGroups.reduce(function _countPrivateGroupsDiscussionsMessages(num: number, room) {
 			return num + (room.prid ? room.msgs : 0);
 		}, 0);
 		statistics.totalPrivateGroupMessages =
-			privateGroups.reduce(function _countPrivateGroupMessages(num: number, room: IRoom) {
+			privateGroups.reduce(function _countPrivateGroupMessages(num: number, room) {
 				return num + room.msgs;
 			}, 0) - totalPrivateGroupsDiscussionsMessages;
 
 		statistics.totalDiscussionsMessages = totalPrivateGroupsDiscussionsMessages + totalChannelDiscussionsMessages;
 
 		statistics.totalDirectMessages = (await Rooms.findByType('d', { projection: { msgs: 1 } }).toArray()).reduce(
-			function _countDirectMessages(num: number, room: IRoom) {
+			function _countDirectMessages(num: number, room) {
 				return num + room.msgs;
 			},
 			0,
 		);
 		statistics.totalLivechatMessages = (await Rooms.findByType('l', { projection: { msgs: 1 } }).toArray()).reduce(
-			function _countLivechatMessages(num: number, room: IRoom) {
+			function _countLivechatMessages(num: number, room) {
 				return num + room.msgs;
 			},
 			0,
@@ -358,20 +352,9 @@ export const statistics = {
 			}),
 		);
 		statsPms.push(
-			Uploads.col
-				.aggregate(
-					[
-						{
-							$group: { _id: 'total', total: { $sum: '$size' } },
-						},
-					],
-					{ readPreference },
-				)
-				.toArray()
-				.then((agg) => {
-					const [result] = agg;
-					statistics.uploadsTotalSize = result ? (result as any).total : 0;
-				}),
+			Uploads.getTotalSize(readPreference).then((total) => {
+				statistics.uploadsTotalSize = total;
+			}),
 		);
 
 		statistics.fileStoreType = settings.get('FileUpload_Storage_Type');
@@ -563,8 +546,6 @@ export const statistics = {
 				}),
 			);
 		}
-
-		statistics.allowUnsafeQueryAndFieldsApiParamsEnabled = process.env.ALLOW_UNSAFE_QUERY_AND_FIELDS_API_PARAMS?.toUpperCase() === 'TRUE';
 
 		await Promise.all(statsPms).catch(log);
 

@@ -2,8 +2,11 @@ import type { IMessage } from '@rocket.chat/core-typings';
 import { Users } from '@rocket.chat/models';
 
 import { settings } from '../../../settings';
+import { keepPublicAuthorFields } from '../../messages/keepPublicAuthorFields';
 
-const filterStarred = <T extends IMessage = IMessage>(message: T, uid?: string): T => {
+type NormalizableMessage = Pick<IMessage, 'u' | 'starred' | 'mentions' | 'reactions'>;
+
+const filterStarred = <T extends Pick<IMessage, 'starred'>>(message: T, uid?: string): T => {
 	// if Allow_anonymous_read is enabled, uid will be undefined
 	if (!uid) return message;
 
@@ -20,17 +23,17 @@ function getNameOfUsername(users: Map<string, string>, username: string): string
 	return users.get(username) || username;
 }
 
-export const normalizeMessagesForUser = async <T extends IMessage = IMessage>(messages: T[], uid?: string): Promise<T[]> => {
+export const normalizeMessagesForUser = async <T extends NormalizableMessage = IMessage>(messages: T[], uid?: string): Promise<T[]> => {
+	messages.forEach((message) => filterStarred(keepPublicAuthorFields(message), uid));
+
 	// if not using real names, there is nothing else to do
 	if (!settings.get('UI_Use_Real_Name')) {
-		return messages.map((message) => filterStarred(message, uid));
+		return messages;
 	}
 
 	const usernames: Set<string> = new Set();
 
 	messages.forEach((message) => {
-		message = filterStarred(message, uid);
-
 		if (!message.u?.username) {
 			return;
 		}
@@ -42,7 +45,11 @@ export const normalizeMessagesForUser = async <T extends IMessage = IMessage>(me
 			}
 		});
 
-		Object.values(message.reactions || {}).forEach((reaction) => reaction.usernames.forEach((username) => usernames.add(username)));
+		Object.values(message.reactions || {}).forEach((reaction) => {
+			if (Array.isArray(reaction.usernames)) {
+				reaction.usernames.forEach((username) => usernames.add(username));
+			}
+		});
 	});
 
 	const names = new Map();
@@ -58,7 +65,7 @@ export const normalizeMessagesForUser = async <T extends IMessage = IMessage>(me
 		names.set(user.username, user.name);
 	});
 
-	messages.forEach((message: IMessage) => {
+	messages.forEach((message) => {
 		if (!message.u) {
 			return;
 		}
@@ -76,6 +83,9 @@ export const normalizeMessagesForUser = async <T extends IMessage = IMessage>(me
 
 		message.reactions = Object.fromEntries(
 			Object.entries(message.reactions).map(([keys, reaction]) => {
+				if (!Array.isArray(reaction.usernames)) {
+					reaction.usernames = [];
+				}
 				reaction.names = reaction.usernames.map((username) => getNameOfUsername(names, username));
 				return [keys, reaction];
 			}),

@@ -3,12 +3,12 @@ import type { UserStatus, IUser } from '@rocket.chat/core-typings';
 import { LivechatDepartment, LivechatDepartmentAgents, LivechatRooms, Users } from '@rocket.chat/models';
 import { removeEmpty } from '@rocket.chat/tools';
 
-import { updateDepartmentAgents } from './Helper';
-import { afterAgentAdded, afterRemoveAgent } from './hooks';
 import { settings } from '../../settings';
 import { callbacks } from '../callbacks';
 import { addUserRolesAsync } from '../roles/addUserRoles';
 import { removeUserFromRolesAsync } from '../roles/removeUserFromRoles';
+import { updateDepartmentAgents } from './Helper';
+import { afterAgentAdded, afterRemoveAgent } from './hooks';
 
 export async function notifyAgentStatusChanged(userId: string, status?: UserStatus) {
 	if (!status) {
@@ -43,6 +43,8 @@ export async function addManager(username: string) {
 }
 
 export async function addAgent(username: string) {
+	// `status` is deliberately not projected: this endpoint has always turned the new agent available
+	// regardless of the user's presence, and `afterAgentAdded` relies on the field being absent to do so.
 	const user = await Users.findOneByUsername(username, { projection: { _id: 1, username: 1 } });
 
 	if (!user) {

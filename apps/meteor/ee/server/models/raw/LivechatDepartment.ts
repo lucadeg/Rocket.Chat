@@ -1,7 +1,7 @@
 import type { ILivechatDepartment, RocketChatRecordDeleted, LivechatDepartmentDTO } from '@rocket.chat/core-typings';
-import type { ILivechatDepartmentModel } from '@rocket.chat/model-typings';
-import { LivechatDepartmentRaw } from '@rocket.chat/models';
-import type { Collection, Document, FindCursor, FindOptions, UpdateResult, Db, AggregationCursor } from 'mongodb';
+import type { ILivechatDepartmentModel, DocumentWithProjection, FindOptionsWithProjection } from '@rocket.chat/model-typings';
+import { LivechatDepartmentRaw, type TrashStore } from '@rocket.chat/models';
+import type { Document, FindCursor, FindOptions, UpdateResult, Db, AggregationCursor } from 'mongodb';
 
 declare module '@rocket.chat/model-typings' {
 	interface ILivechatDepartmentModel {
@@ -17,7 +17,7 @@ declare module '@rocket.chat/model-typings' {
 }
 
 export class LivechatDepartmentEE extends LivechatDepartmentRaw implements ILivechatDepartmentModel {
-	constructor(db: Db, trash?: Collection<RocketChatRecordDeleted<ILivechatDepartment>>) {
+	constructor(db: Db, trash?: TrashStore<RocketChatRecordDeleted<ILivechatDepartment>>) {
 		super(db, trash);
 	}
 
@@ -33,7 +33,10 @@ export class LivechatDepartmentEE extends LivechatDepartmentRaw implements ILive
 		return this.updateMany({ parentId: id }, { $unset: { parentId: 1 }, $pull: { ancestors: id } });
 	}
 
-	override findActiveByUnitIds<T extends Document = ILivechatDepartment>(unitIds: string[], options: FindOptions<T> = {}): FindCursor<T> {
+	override findActiveByUnitIds<
+		T extends Document = ILivechatDepartment,
+		O extends FindOptionsWithProjection<T> = FindOptionsWithProjection<T>,
+	>(unitIds: string[], options?: O): FindCursor<DocumentWithProjection<T, O>> {
 		const query = {
 			enabled: true,
 			numAgents: { $gt: 0 },
@@ -43,7 +46,7 @@ export class LivechatDepartmentEE extends LivechatDepartmentRaw implements ILive
 			},
 		};
 
-		return this.find<T>(query, options);
+		return this.find<T, O>(query, options);
 	}
 
 	override findEnabledWithAgentsAndBusinessUnit<T extends Document = ILivechatDepartment>(
@@ -58,11 +61,11 @@ export class LivechatDepartmentEE extends LivechatDepartmentRaw implements ILive
 	}
 
 	override findByParentId(parentId: string, options?: FindOptions<ILivechatDepartment>): FindCursor<ILivechatDepartment> {
-		return this.col.find({ parentId }, options);
+		return this.find({ parentId }, options);
 	}
 
 	override findAgentsByBusinessHourId(businessHourId: string): AggregationCursor<{ agentIds: string[] }> {
-		return this.col.aggregate<{ agentIds: string[] }>([
+		return this.aggregate<{ agentIds: string[] }>([
 			{
 				$match: {
 					businessHourId,

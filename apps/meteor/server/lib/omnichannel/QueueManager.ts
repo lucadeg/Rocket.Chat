@@ -1,6 +1,6 @@
 import { Apps, AppEvents } from '@rocket.chat/apps';
 import { AppsEngineException } from '@rocket.chat/apps-engine/definition/exceptions/AppsEngineException';
-import { Message, Omnichannel } from '@rocket.chat/core-services';
+import { Message, Omnichannel, ClientSafeError } from '@rocket.chat/core-services';
 import type {
 	ILivechatDepartment,
 	IOmnichannelRoomInfo,
@@ -14,25 +14,30 @@ import type {
 import { LivechatInquiryStatus } from '@rocket.chat/core-typings';
 import { Logger } from '@rocket.chat/logger';
 import type { InsertionModel } from '@rocket.chat/model-typings';
-import { LivechatContacts, LivechatDepartment, LivechatInquiry, LivechatRooms, Users } from '@rocket.chat/models';
+import {
+	getMongoClient,
+	LivechatContacts,
+	LivechatDepartment,
+	LivechatInquiry,
+	LivechatRooms,
+	shouldRetryTransaction,
+	Users,
+} from '@rocket.chat/models';
 import { Random } from '@rocket.chat/random';
-import { Match, check } from 'meteor/check';
-import { Meteor } from 'meteor/meteor';
 
-import { createLivechatRoom, createLivechatInquiry, allowAgentSkipQueue, prepareLivechatRoom } from './Helper';
-import { RoutingManager } from './RoutingManager';
-import { isVerifiedChannelInSource } from './contacts/isVerifiedChannelInSource';
-import { checkOnlineForDepartment } from './departmentsLib';
-import { afterInquiryQueued, afterRoomQueued, beforeDelegateAgent, beforeRouteChat, onNewRoom } from './hooks';
-import { checkOnlineAgents, getOnlineAgents } from './service-status';
-import { getInquirySortMechanismSetting } from './settings';
-import { getOmniChatSortQuery } from '../../../app/livechat/lib/inquiries';
-import { i18n } from '../../../app/utils/lib/i18n';
 import { dispatchInquiryPosition } from '../../../ee/server/lib/omnichannel/Helper';
-import { client, shouldRetryTransaction } from '../../database/utils';
+import { i18n } from '../../../lib/i18n';
+import { getOmniChatSortQuery } from '../../../lib/livechat/inquiries';
 import { sendNotification } from '../../hooks/messages/sendNotificationsOnMessage';
 import { settings } from '../../settings';
 import { notifyOnLivechatInquiryChangedById, notifyOnLivechatInquiryChanged } from '../notifyListener';
+import { isVerifiedChannelInSource } from './contacts/isVerifiedChannelInSource';
+import { checkOnlineForDepartment } from './departmentsLib';
+import { createLivechatRoom, createLivechatInquiry, allowAgentSkipQueue, prepareLivechatRoom } from './Helper';
+import { afterInquiryQueued, afterRoomQueued, beforeDelegateAgent, beforeRouteChat, onNewRoom } from './hooks';
+import { RoutingManager } from './RoutingManager';
+import { checkOnlineAgents, getOnlineAgents } from './service-status';
+import { getInquirySortMechanismSetting } from './settings';
 
 const logger = new Logger('QueueManager');
 
@@ -58,7 +63,8 @@ export const saveQueueInquiry = async (inquiry: ILivechatInquiryRecord) => {
  *  @deprecated
  */
 export const queueInquiry = async (inquiry: ILivechatInquiryRecord, defaultAgent?: SelectedAgent) => {
-	const room = await LivechatRooms.findOneById(inquiry.rid, { projection: { v: 1 } });
+	// No projection: requeueInquiry forwards the room into the routing pipeline, which expects a full room.
+	const room = await LivechatRooms.findOneById(inquiry.rid);
 
 	if (!room) {
 		await saveQueueInquiry(inquiry);
@@ -111,7 +117,7 @@ export class QueueManager {
 			throw new Error('inquiry-not-found');
 		}
 
-		if (dbInquiry.status === 'ready') {
+		if (dbInquiry.status === LivechatInquiryStatus.READY) {
 			logger.debug({
 				msg: 'Inquiry is ready. Delegating to agent',
 				inquiryId: inquiry._id,
@@ -255,7 +261,7 @@ export class QueueManager {
 		extraData?: IOmnichannelRoomExtraData,
 		attempts = 3,
 	): Promise<{ room: IOmnichannelRoom; inquiry: ILivechatInquiryRecord }> {
-		const session = client.startSession();
+		const session = getMongoClient().startSession();
 		try {
 			session.startTransaction();
 			const room = await createLivechatRoom(insertionRoom, session);
@@ -278,7 +284,7 @@ export class QueueManager {
 					logger.debug({ msg: 'Retrying transaction because of transient error', attemptsLeft: attempts });
 					return this.startConversation(rid, insertionRoom, guest, roomInfo, defaultAgent, message, extraData, attempts - 1);
 				}
-				throw new Error('error-failed-to-start-conversation');
+				throw new Error('error-failed-to-start-conversation', { cause: e });
 			}
 			throw e;
 		} finally {
@@ -302,17 +308,6 @@ export class QueueManager {
 		extraData?: IOmnichannelRoomExtraData;
 	}) {
 		logger.debug({ msg: 'Requesting room for guest', guestId: guest._id });
-		check(
-			guest,
-			Match.ObjectIncluding({
-				_id: String,
-				username: String,
-				status: Match.Maybe(String),
-				department: Match.Maybe(String),
-				name: Match.Maybe(String),
-				activity: Match.Maybe([String]),
-			}),
-		);
 
 		const defaultAgent =
 			(await beforeDelegateAgent(agent, {
@@ -341,15 +336,15 @@ export class QueueManager {
 
 		if (!settings.get('Livechat_accept_chats_with_no_agents')) {
 			if (agent && !defaultAgent) {
-				throw new Meteor.Error('no-agent-online', 'Sorry, no online agents');
+				throw new ClientSafeError('no-agent-online', 'Sorry, no online agents');
 			}
 
 			if (!defaultAgent && guest.department && !department) {
-				throw new Meteor.Error('no-agent-online', 'Sorry, no online agents');
+				throw new ClientSafeError('no-agent-online', 'Sorry, no online agents');
 			}
 
 			if (!agent && !guest.department && !(await checkOnlineAgents())) {
-				throw new Meteor.Error('no-agent-online', 'Sorry, no online agents');
+				throw new ClientSafeError('no-agent-online', 'Sorry, no online agents');
 			}
 		}
 
@@ -362,7 +357,7 @@ export class QueueManager {
 			await Apps.self?.triggerEvent(AppEvents.IPreLivechatRoomCreatePrevent, insertionRoom);
 		} catch (error: any) {
 			if (error.name === AppsEngineException.name) {
-				throw new Meteor.Error('error-app-prevented', error.message);
+				throw new ClientSafeError('error-app-prevented', error.message);
 			}
 
 			throw error;

@@ -2,25 +2,25 @@ import type { IMessage } from '@rocket.chat/core-typings';
 import { useConnectionStatus } from '@rocket.chat/ui-contexts';
 import { renderHook, waitFor } from '@testing-library/react';
 
-import { useLoadMissedMessages } from './useLoadMissedMessages';
-import { upsertMessageBulk } from '../../../../app/ui-utils/client/lib/RoomHistoryManager';
-import { sdk } from '../../../../app/utils/client/lib/SDKClient';
+import { upsertMessageBulk } from '../../../lib/RoomHistoryManager';
+import { sdk } from '../../../lib/SDKClient';
 import { Messages } from '../../../stores/Messages';
 import { Subscriptions } from '../../../stores/Subscriptions';
+import { useLoadMissedMessages } from './useLoadMissedMessages';
 
 jest.mock('@rocket.chat/ui-contexts', () => ({
 	useConnectionStatus: jest.fn(),
 }));
 
-jest.mock('../../../../app/ui-utils/client/lib/LegacyRoomManager', () => ({
+jest.mock('../../../lib/LegacyRoomManager', () => ({
 	LegacyRoomManager: { openedRooms: { 'room-id': { rid: 'room-id' } } },
 }));
 
-jest.mock('../../../../app/ui-utils/client/lib/RoomHistoryManager', () => ({
+jest.mock('../../../lib/RoomHistoryManager', () => ({
 	upsertMessageBulk: jest.fn(),
 }));
 
-jest.mock('../../../../app/utils/client/lib/SDKClient', () => ({
+jest.mock('../../../lib/SDKClient', () => ({
 	sdk: { rest: { get: jest.fn() } },
 }));
 

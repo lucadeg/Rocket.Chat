@@ -3,10 +3,10 @@ import { Readable } from 'node:stream';
 import { Upload } from '@rocket.chat/core-services';
 import { ajv, ajvQuery } from '@rocket.chat/rest-typings';
 
-import type { ClientRouter } from './_shared';
-import { internalError, isMatrixErrorProps, license, tags } from './_shared';
 import { MatrixMediaService } from '../../../services/MatrixMediaService';
 import { isAppServiceAuthenticatedMiddleware } from '../../middlewares/isAppServiceAuthenticated';
+import type { ClientRouter } from './_shared';
+import { internalError, isMatrixErrorProps, license, tags } from './_shared';
 
 const MediaParamsSchema = {
 	type: 'object',
@@ -22,10 +22,12 @@ const isMediaParamsProps = ajv.compile(MediaParamsSchema);
 const ThumbnailQuerySchema = {
 	type: 'object',
 	properties: {
-		width: { oneOf: [{ type: 'number' }, { type: 'string' }] },
-		height: { oneOf: [{ type: 'number' }, { type: 'string' }] },
+		// union type lists rather than `oneOf`: ajvQuery coerces between number and string, so both
+		// `oneOf` branches would match a numeric value and fail validation
+		width: { type: ['number', 'string'] },
+		height: { type: ['number', 'string'] },
 		method: { type: 'string', enum: ['crop', 'scale'] },
-		timeout_ms: { oneOf: [{ type: 'number' }, { type: 'string' }] },
+		timeout_ms: { type: ['number', 'string'] },
 	},
 };
 
